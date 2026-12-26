@@ -1,0 +1,2388 @@
+# Ownership, cloning, boxing, place paths, string views, and
+# raising-slot analysis for Rust emission.
+
+load @fate/base/list
+  find list
+  find get
+
+load @fate/base/maybe
+  find maybe
+
+load @fate/base/text
+  find rune-code-at
+  find starts-with
+  find ends-with
+
+load @fate/compiler/parser/diagnostic
+  find span
+
+load @fate/compiler/compile/node
+  find type
+  find expression
+  find statement
+  find expression-type
+  find unknown-type
+
+load @fate/compiler/compile/node/children
+  find node-handle
+  find node-children
+
+load ./names
+  find rust-element
+  find snake
+  find vname
+  find pascal
+  find as-usize
+  find rust-string
+  find collect-vars
+
+load ./tables
+  find empty-of
+  find is-path
+
+load @fate/compiler/compile/backend/shapes
+  find type-raises
+
+load @fate/compiler/base/collection-helpers
+  find has-text
+  find add-text
+  find join-texts
+
+load @fate/compiler/compile/node/query
+  find variable-name-of
+
+load @fate/compiler/compile/emit-helpers
+  find type-and-span
+
+load ./emit-support
+  find rust-slot-take
+  find rust-facts
+  find rust-state
+  find kind-of
+  find kind-of-node
+  find named-of
+  find element-of
+  find copy-type
+  find is-variable
+  find form-of
+  find is-dotted-word
+  find is-integer-text
+  find is-digit-text
+  find contains-text
+  find static-text
+  find module-const-name
+  find payload-of
+  find is-shared
+  find spell
+  find spell-type
+  find root-variable
+  find number-text
+  find statement-handles
+  find names-of-body
+  find resolved-type
+  find is-slot-kind
+  find is-some-expression
+  find plain-member-root
+  find emit-dispatch
+  find dispatch-emit-expr
+
+# item 0029: every clone this pass writes, by the Term type it
+# clones, so the driver can tell which recursive forms are never
+# cloned and may hold their children in a `Box`. A clone whose
+# type is not known, or is generic, may be cloning any form
+task note-clone
+  take given, like maybe, like type
+  take st, like rust-state
+  take facts, like rust-facts
+
+  sift given
+    case some
+      take known
+
+      sift known
+        case unknown
+          save st.clone-generic, true
+        case dynamic
+          # `dynamic` is `Rc<dyn Any>`: cloning it only
+          # increments the Rc count and never clones user forms
+          flex nothing, 0
+        case variable
+          save st.clone-generic, true
+
+        miss
+          clone-visit
+            bind known
+            bind st
+            bind facts
+
+    case none
+      save st.clone-generic, true
+
+task clone-visit, mark private
+  take known, like type
+  take st, like rust-state
+  take facts, like rust-facts
+
+  sift known
+    case named
+      take name, name type-name
+      take args, name type-args
+
+      # `mark shared` wraps `Rc<RefCell<T>>`: cloning only bumps
+      # Rc and never clones inner fields
+      case facts.context.shared-forms.has(type-name)
+        st.clone-forms.set(type-name, true)
+        back
+
+      # a generic letter (`like t`) is a type variable spelled
+      # by name
+      case
+        and
+          is-equal(type-name.length, 1)
+          is-lower-letter(type-name)
+          not(facts.record-fields.has(type-name))
+
+        save st.clone-generic, true
+
+      st.clone-forms.set(type-name, true)
+
+      walk type-args
+        take arg
+
+        clone-visit
+          bind known, arg
+          bind st
+          bind facts
+
+    case variable
+      save st.clone-generic, true
+    case unknown
+      save st.clone-generic, true
+    case dynamic
+      flex nothing, 0
+    miss flex nothing, 0
+
+task is-lower-letter
+  take text, like text
+  like boolean
+
+  flex code, rune-code-at(text, 0)
+  back and(is-minimum(code, 97), is-maximum(code, 122))
+
+# when a plain owned Vec / stack collection is cloned, its
+# element types are cloned too
+task clone-collection-elements
+  take known, like type
+  take st, like rust-state
+  take facts, like rust-facts
+
+  sift known
+    case array
+      take element
+
+      note-clone
+        make some, element
+        st
+        facts
+
+    case map
+      take key, name map-key
+      take value, name map-value
+
+      note-clone
+        make some, map-key
+        st
+        facts
+
+      note-clone
+        make some, map-value
+        st
+        facts
+
+    miss flex nothing, 0
+
+# a read just written as a `.clone()`: counted as a clone, not
+# as some other use of its name
+task count-clone
+  take value, like expression
+  take st, like rust-state
+
+  sift value
+    case variable
+      take name, name variable-name
+
+      case st.statement-uses.has(variable-name)
+        flex uses, st.statement-uses.get(variable-name)
+        save uses.other, subtract(uses.other, 1)
+        save uses.clone, add(uses.clone, 1)
+
+    miss flex nothing, 0
+
+# held by value here: not a cell, a borrowed reference, a lent
+# or owned list, a text slice or a shared handle, and a named
+# type that is no `Copy` one
+task held-by-value, mark private
+  take value, like expression
+  take name, like text
+  take st, like rust-state
+  take facts, like rust-facts
+  like boolean
+
+  flex given, expression-type(value)
+
+  back
+    and
+      is-equal(kind-of(given), 'named')
+      not(copy-type(given))
+      not(is-shared(given, facts))
+      not(st.cell-vars.has(name))
+      not(st.borrowed-names.has(name))
+      not(st.lent-names.has(name))
+      not(st.owned-names.has(name))
+      not(st.slice-names.has(name))
+
+# a read that is its name's last (`lastReads`), of a record or
+# variant held by value here, not inside a closure or guard
+task last-move
+  take value, like expression
+  take st, like rust-state
+  take facts, like rust-facts
+  like boolean
+
+  sift value
+    case variable
+      take name, name variable-name
+
+      back
+        and
+          is-equal(st.closure-depth, 0)
+          is-equal(st.guard-depth, 0)
+          facts.is-move-node(value)
+          held-by-value
+            bind value
+            bind name, variable-name
+            bind st
+            bind facts
+
+    miss back false
+
+# the last of several reads of its name in this statement
+# (`manyMoves`), every earlier one written as a clone: asked
+# BEFORE the read is written, which counts as a use of its own
+task last-of-many-move
+  take value, like expression
+  take st, like rust-state
+  take facts, like rust-facts
+  like boolean
+
+  sift value
+    case variable
+      take name, name variable-name
+
+      case not(facts.is-many-move(value))
+        back false
+      case not(st.statement-uses.has(variable-name))
+        back false
+
+      flex prior, st.statement-uses.get(variable-name)
+
+      back
+        and
+          is-equal(prior.other, 0)
+          is-above(prior.clone, 0)
+          is-equal(st.closure-depth, 0)
+          is-equal(st.guard-depth, 0)
+          held-by-value
+            bind value
+            bind name, variable-name
+            bind st
+            bind facts
+
+    miss back false
+
+# a value given away: cloned unless this is its variable's last
+# use, or it is a `Copy` value, or its rendering already clones,
+# a cell's read (which clones out of the cell), a slot taken, or
+# an inner list a list of lists owns
+task owned
+  take dispatch, like emit-dispatch
+  take value, like expression
+  take st, like rust-state
+  take facts, like rust-facts
+  like text
+
+  flex last-of-many
+    last-of-many-move
+      bind value
+      bind st
+      bind facts
+
+  flex rendered
+    dispatch-emit-expr
+      bind dispatch
+      bind node, value
+      bind st
+      bind facts
+
+  flex already-owned, st.last-expression-owned
+  flex given, expression-type(value)
+  flex form, form-of(value)
+  flex name, variable-name-of(value)
+  flex has-type, is-unequal(kind-of(given), '')
+
+  flex clones
+    and
+      or
+        is-equal(form, 'variable')
+        is-equal(form, 'member')
+      has-type
+
+  case clones
+    save clones
+      and
+        or
+          is-unequal(kind-of(given), 'function')
+          is-equal(form, 'member')
+        not(copy-type(given))
+
+  case clones
+    save clones, not(already-owned)
+
+  case and(clones, is-equal(form, 'variable'))
+    case st.cell-vars.has(name)
+      save clones, false
+
+    case
+      and
+        st.move-args.has(name)
+        is-equal(st.closure-depth, 0)
+
+      save clones, false
+
+  case clones
+    save clones
+      and
+        not
+          last-move
+            bind value
+            bind st
+            bind facts
+        not(last-of-many)
+        not(is-some-slot(facts.slot-read-of(value)))
+        not(facts.owns-inner-item(value))
+
+  # a borrowed name (a record field the arm binds by reference,
+  # a parameter taken by reference) is a reference, so its last
+  # read moves nothing out: it is cloned there too. Moved,
+  # `result_maybe = result` gave a `&Maybe<Type>` where the
+  # `Maybe<Type>` was (E0308, kotlin-emit.tree's closure-type,
+  # term-self-host-001-2145)
+  case
+    and
+      is-equal(form, 'variable')
+      st.borrowed-names.has(name)
+      not(copy-type(given))
+      not(st.cell-vars.has(name))
+
+    save clones, not(already-owned)
+
+  case clones
+    note-clone(given, st, facts)
+    count-clone(value, st)
+
+    back '{rendered}.clone()'
+
+  back rendered
+
+task is-some-slot
+  take given, like maybe rust-slot-take
+  like boolean
+
+  sift given
+    case some
+      back true
+    case none
+      back false
+
+# a list given to a field that owns it (`ownedFields`), as the
+# plain `Vec`: an owned local moves in, a lent or slice variable
+# copies its slice, a shared list borrows and clones its `Vec`,
+# a fresh task's answer is taken as it is, an empty list is a
+# new one
+task plain-list
+  take dispatch, like emit-dispatch
+  take value, like expression
+  take st, like rust-state
+  take facts, like rust-facts
+  like text
+
+  sift value
+    case variable
+      take name, name variable-name
+
+      case st.owned-names.has(variable-name)
+        back vname(variable-name)
+
+      case
+        or
+          st.slice-names.has(variable-name)
+          st.lent-names.has(variable-name)
+
+        back '{vname(variable-name)}.to_vec()'
+
+      back '({dispatch-emit-expr(dispatch, value, st, facts)}).borrow().clone()'
+
+    case call
+      save st.raw-fresh, true
+
+      flex made
+        dispatch-emit-expr
+          bind dispatch
+          bind node, value
+          bind st
+          bind facts
+
+      save st.raw-fresh, false
+      back made
+
+    miss flex nothing, 0
+
+  back 'Vec::new()'
+
+# A value flowing into an `unknown` or `dynamic` slot boxes, a
+# literal integer pinned to `i64` and a list or a hash naming
+# its own type. A read or a call whose own type is unknown is
+# already the boxed dynamic, and so is one whose type is
+# `dynamic`, a native module's answer: a channel's `receive`
+# hands back the `Rc<dyn Any>` it was sent, and boxing that
+# again put an `Rc` where the receiver's downcast wanted the
+# message (test/compile/roundtrip.ts, the two Rust channel
+# programs) A closure, task local or top-level task boxed into
+# an `unknown` or `dynamic` slot must coerce to its trait-object
+# type `Rc<dyn Fn(...)>` so a caller's
+# `downcast_ref::<Rc<dyn Fn(...)>>` succeeds instead of seeing
+# the uncoerced closure or function-item type. Leaves unresolved
+# generic signatures uncoerced so type inference stays free
+task box-function, mark private
+  take value, like expression
+  take rendered, like text
+  take facts, like rust-facts
+  like text
+
+  sift expression-type(value)
+    case some
+      take known
+
+      sift known
+        case function
+          take params, name fn-params
+          take result, name fn-result
+          take effects, name fn-effects
+
+          flex has-free, false
+
+          walk collect-vars make some, known
+            take id
+
+            case not(facts.context.var-names.has(id))
+              save has-free, true
+
+          case has-free
+            back ''
+
+          flex form, form-of(value)
+
+          flex unraised
+            or
+              is-equal(form, 'closure')
+              and
+                is-equal(form, 'variable')
+                starts-with(rendered, 'std::rc::Rc::new(')
+
+          flex clean-effects, make list
+
+          walk fn-effects
+            take effect
+
+            flex is-halt
+              and
+                is-unequal(effect, 'halt kink')
+                starts-with(effect, 'halt ')
+
+            case not(and(unraised, is-halt))
+              clean-effects.push(effect)
+
+          flex shaped
+            make type.function
+              bind params, fn-params
+              bind result, fn-result
+              bind effects, clean-effects
+
+          flex fn-type, spell-type(shaped, facts)
+          back '(\{ let __fn: {fn-type} = {rendered}; std::rc::Rc::new(__fn) as std::rc::Rc<dyn std::any::Any> \})'
+
+        miss back ''
+
+    case none
+      back ''
+
+task box-unknown
+  take into, like maybe, like type
+  take value, like expression
+  take rendered, like text
+  take facts, like rust-facts
+  like text
+
+  flex form, form-of(value)
+  flex kind, held-kind-of-node(value, facts)
+
+  # a whole number into a `float` slot (a field, a parameter) is
+  # made the `f64` there: Term's number is one, rustc refused
+  # `0` and an `i64` where an `f64` is (E0308, knit/spend.tree's
+  # `bind(dollars, 0)`, term-self-host-001-1094)
+  case
+    and
+      is-equal(kind-of(into), 'float')
+      or
+        is-equal(form, 'integer')
+        is-equal(kind, 'number')
+
+    back '(({rendered}) as f64)'
+
+  case
+    and
+      is-equal(kind-of(into), 'number')
+      is-equal(kind, 'float')
+
+    back '(({rendered}) as i64)'
+
+  case
+    and
+      is-unequal(kind-of(into), 'unknown')
+      is-unequal(kind-of(into), 'dynamic')
+
+    back rendered
+
+  case
+    is-equal rendered
+      '(std::rc::Rc::new(()) as std::rc::Rc<dyn std::any::Any>)'
+
+    back rendered
+
+  case
+    and
+      or
+        is-equal(form, 'variable')
+        is-equal(form, 'member')
+        is-equal(form, 'call')
+        is-equal(form, 'await')
+      or
+        is-equal(kind, 'unknown')
+        is-equal(kind, 'dynamic')
+
+    back rendered
+
+  # a read whose type is a type variable nothing constrains
+  # spells the boxed dynamic already, as box-element has it: an
+  # item walked out of an untyped `make list` of parse answers,
+  # handed to a task's dynamic parameter, was boxed a second
+  # time and every json read of it answered null
+  # (term-self-host-001-1853)
+  case
+    and
+      or
+        is-equal(form, 'variable')
+        is-equal(form, 'member')
+        is-equal(form, 'call')
+        is-equal(form, 'await')
+      is-equal(kind, 'variable')
+
+    case
+      is-equal spell(expression-type(value), facts)
+        'std::rc::Rc<dyn std::any::Any>'
+
+      back rendered
+
+  case is-equal(form, 'integer')
+    back '(std::rc::Rc::new(({rendered}) as i64) as std::rc::Rc<dyn std::any::Any>)'
+
+  case
+    or
+      is-equal(kind, 'array')
+      is-equal(kind, 'map')
+
+    back '(std::rc::Rc::<{spell(expression-type(value), facts)}\>::new({rendered}) as std::rc::Rc<dyn std::any::Any>)'
+
+  case is-equal(kind, 'function')
+    flex fn-boxed
+      box-function
+        bind value
+        bind rendered
+        bind facts
+
+    case is-present(fn-boxed)
+      back fn-boxed
+
+  back '(std::rc::Rc::new({rendered}) as std::rc::Rc<dyn std::any::Any>)'
+
+# the kind a value answers, seen through an `await` the async
+# pass wrapped round a call after checking: that await carries
+# no type of its own, so the call inside says what it hands
+# back. Read bare, an awaited call to a task that answers
+# `unknown` read as no kind and boxed a second time,
+# `Rc<Rc<dyn Any>>`, and every read of it saw the outer box
+# (`strings::from_value` answered empty text: map-concurrent's
+# run-lane, term-self-host-001-1252). An awaited call to a Term
+# task that answers `dynamic` is read through as well, since its
+# Rust function answers the `Rc<dyn Any>` itself: boxed again,
+# every json read of a saved answer answered null (race-record's
+# read-races, term-self-host-001-1853). An awaited `dock load`
+# call typed `dynamic` may hand back a plain value from its
+# shim, so it keeps the kind it read before
+task held-kind-of-node
+  take node, like expression
+  take facts, like rust-facts
+  like text
+
+  flex own, kind-of-node(node)
+
+  sift node
+    case await
+      take expr, name await-expr
+
+      flex inner, kind-of-node(await-expr)
+
+      case and(is-absent(own), is-equal(inner, 'unknown'))
+        back 'unknown'
+
+      case
+        and
+          is-absent(own)
+          is-equal(inner, 'dynamic')
+          is-term-task-call(await-expr, facts)
+
+        back 'dynamic'
+
+      back own
+
+    miss back own
+
+# a call to a task of the program by its own name, whose Rust
+# function answers what its Term type says: never a call into a
+# `dock load` module (`fs/read`), nor a found bind of a native
+# module (`native-aliases`)
+task is-term-task-call, mark private
+  take node, like expression
+  take facts, like rust-facts
+  like boolean
+
+  sift node
+    case call
+      take callee, name call-callee
+
+      sift call-callee
+        case variable
+          take name, name variable-name
+          back not(facts.native-aliases.has(variable-name))
+        miss back false
+
+    miss back false
+
+# An item pushed onto a list of the boxed dynamic boxes as a
+# call's argument does, whichever way the push is written: an
+# identity task taking `unknown` inlines away with the box its
+# call site would have made (term-self-host-001-0532). The test
+# is the list's own spelling, so an element nothing constrains,
+# which spells the boxed dynamic too, boxes as well, unless the
+# item is such a value already
+task box-pushed
+  take list-type, like maybe, like type
+  take item, like expression
+  take rendered, like text
+  take facts, like rust-facts
+  like text
+
+  sift element-of(list-type)
+    case some
+      take element
+
+      back
+        box-element
+          bind element
+          bind item
+          bind rendered
+          bind facts
+
+    case none
+      back rendered
+
+# the same test for any place holding a boxed element: a list's
+# item or a hash's value
+task box-element
+  take element, like type
+  take item, like expression
+  take rendered, like text
+  take facts, like rust-facts
+  like text
+
+  case
+    is-unequal rust-element(element, facts.context)
+      'std::rc::Rc<dyn std::any::Any>'
+
+    back
+      box-unknown
+        make some, element
+        item
+        rendered
+        facts
+
+  flex form, form-of(item)
+  flex held, held-kind-of-node(item, facts)
+
+  case
+    and
+      or
+        is-equal(form, 'variable')
+        is-equal(form, 'member')
+        is-equal(form, 'call')
+        is-equal(form, 'await')
+      is-equal(held, 'variable')
+
+    back rendered
+
+  back
+    box-unknown
+      make some, unknown-type()
+      item
+      rendered
+      facts
+
+# a path `r/field` to a plain record's list field that the
+# record owns (`ownedFields`): the `Vec` itself
+task owned-path
+  take target, like expression
+  take facts, like rust-facts
+  like boolean
+
+  sift target
+    case member
+      take target, name member-target
+      take name, name member-name
+      take index, name member-index
+
+      sift member-index
+        case some
+          back false
+
+        case none
+          flex holder, named-of(expression-type(member-target))
+
+          case is-equal(kind-of-node(member-target), 'named')
+            back facts.field-lists.has('{holder}/{member-name}')
+
+          back false
+
+    miss back false
+
+# is this a raise's frames, `flow` read off a value typed
+# `exception` (the carrier, decision 085)
+task is-caught-flow
+  take target, like expression
+  like boolean
+
+  sift target
+    case member
+      take target, name member-target
+      take name, name member-name
+      take index, name member-index
+
+      sift member-index
+        case some
+          back false
+
+        case none
+          flex holder, named-of(expression-type(member-target))
+
+          back
+            and
+              is-equal(member-name, 'flow')
+              is-equal(holder, 'exception')
+
+    miss back false
+
+# whether a list expression refers to a top-level read-only
+# `const &[T]` slice (never shadowed by a local binding)
+task is-readonly-const-list
+  take target, like expression
+  take st, like rust-state
+  take facts, like rust-facts
+  like boolean
+
+  sift target
+    case variable
+      take name, name variable-name
+
+      back
+        and
+          facts.readonly-list-consts.has(variable-name)
+          not(st.local-names.has(variable-name))
+
+    miss back false
+
+# whether a list expression refers to a top-level read-only
+# `const &[&str]` slice (never shadowed by a local binding)
+task is-readonly-text-const-list
+  take target, like expression
+  take st, like rust-state
+  take facts, like rust-facts
+  like boolean
+
+  sift target
+    case variable
+      take name, name variable-name
+
+      back
+        and
+          facts.readonly-text-list-consts.has(variable-name)
+          not(st.local-names.has(variable-name))
+
+    miss back false
+
+# whether an expression reads an element from a top-level
+# read-only `const &[&str]` slice (`table.get(i)`,
+# `table.at(i)`, `table.{i}`, or free `get(table, i)` /
+# `at(table, i)`)
+task is-readonly-text-list-read
+  take target, like expression
+  take st, like rust-state
+  take facts, like rust-facts
+  like boolean
+
+  sift target
+    case member
+      take target, name member-target
+      take index, name member-index
+
+      sift member-index
+        case some
+          back
+            is-readonly-text-const-list
+              bind target, member-target
+              bind st
+              bind facts
+
+        case none
+          back false
+
+    case call
+      take callee, name call-callee
+      take args, name call-args
+
+      sift call-callee
+        case member
+          take target, name member-target
+          take name, name method-name
+          take index, name member-index
+
+          sift member-index
+            case none
+              back
+                and
+                  or
+                    is-equal(method-name, 'get')
+                    is-equal(method-name, 'at')
+                  is-minimum(call-args.length, 1)
+                  is-readonly-text-const-list
+                    bind target, member-target
+                    bind st
+                    bind facts
+
+            case some
+              back false
+
+        case variable
+          take name, name callee-name
+
+          back
+            and
+              not(st.local-names.has(callee-name))
+              or
+                is-equal(callee-name, 'get')
+                is-equal(callee-name, 'at')
+              is-minimum(call-args.length, 2)
+              is-readonly-text-const-list
+                bind target, get(call-args, 0)
+                bind st
+                bind facts
+
+        miss back false
+
+    miss back false
+
+# a list's contents for reading or writing: the lent Vec itself,
+# a top-level read-only `const &[T]` slice, a record's own Vec
+# read through its path, or a borrow of the shared cell
+task view
+  take dispatch, like emit-dispatch
+  take target, like expression
+  take write, like boolean
+  take st, like rust-state
+  take facts, like rust-facts
+  like text
+
+  sift target
+    case variable
+      take name, name variable-name
+
+      case
+        and
+          not(write)
+          facts.readonly-list-consts.has(variable-name)
+          not(st.local-names.has(variable-name))
+
+        back module-const-name(variable-name)
+
+      case
+        or
+          st.lent-names.has(variable-name)
+          st.owned-maps.has(variable-name)
+
+        back vname(variable-name)
+
+    miss flex nothing, 0
+
+  case owned-path(target, facts)
+    flex outer, st.writing-path
+    save st.writing-path, write
+
+    flex path
+      member-path
+        bind dispatch
+        bind node, target
+        bind st
+        bind facts
+
+    save st.writing-path, outer
+    back path
+
+  flex word, 'borrow'
+
+  case write
+    save word, 'borrow_mut'
+
+  back '{dispatch-emit-expr(dispatch, target, st, facts)}.{word}()'
+
+# whether a list expression is already held directly as a lent
+# slice (`&[T]`), top-level `const &[T]`, lent mutable `Vec`,
+# owned `Vec`, or a plain record's owned `Vec` field (never
+# wrapped in `Rc<RefCell<...>>`)
+task is-direct-list-expr
+  take target, like expression
+  take st, like rust-state
+  take facts, like rust-facts
+  like boolean
+
+  sift target
+    case variable
+      take name, name variable-name
+
+      case
+        and
+          facts.readonly-list-consts.has(variable-name)
+          not(st.local-names.has(variable-name))
+
+        back true
+
+      case st.cell-vars.has(variable-name)
+        back false
+
+      back
+        or
+          st.lent-names.has(variable-name)
+          st.slice-names.has(variable-name)
+          st.owned-names.has(variable-name)
+          st.owned-maps.has(variable-name)
+
+    miss back owned-path(target, facts)
+
+# render a direct list expression (`&[T]`, `const &[T]`,
+# `&mut Vec<T>`, or `Vec<T>`) without `.borrow()`
+task direct-list-expr
+  take dispatch, like emit-dispatch
+  take target, like expression
+  take st, like rust-state
+  take facts, like rust-facts
+  like text
+
+  sift target
+    case variable
+      take name, name variable-name
+
+      case
+        and
+          facts.readonly-list-consts.has(variable-name)
+          not(st.local-names.has(variable-name))
+
+        back module-const-name(variable-name)
+
+      back vname(variable-name)
+
+    miss
+      back
+        view dispatch
+          target
+          false
+          st
+          facts
+
+# live read of a field off a match subject whose field is
+# written inside the arm (`arm-write`): reads the updated
+# subject rather than the destructured local (which held the
+# pre-write value and may have been moved)
+task arm-live-read, mark private
+  take subject-target, like expression
+  take subject-name, like text
+  take variant, like text
+  take field-name, like text
+  take facts, like rust-facts
+  like text
+
+  flex owner, named-of(expression-type(subject-target))
+
+  case
+    and
+      is-absent(owner)
+      facts.variant-owner.has(variant)
+
+    save owner, facts.variant-owner.get(variant)
+
+  flex payload
+    payload-of
+      bind owner
+      bind label, variant
+      bind facts
+
+  sift payload
+    case some
+      back '(match &{vname(subject-name)} \{ {pascal(owner)}::{pascal(variant)}(__n) => __n.{snake(field-name)}.clone(), _ => unreachable!() \})'
+    case none
+      back '(match &{vname(subject-name)} \{ {pascal(owner)}::{pascal(variant)} \{ {snake(field-name)}: __n, .. \} => __n.clone(), _ => unreachable!() \})'
+
+# canonical slashed key for a variable or plain unindexed member
+# chain (`item/code`, `order/customer/code`), empty for indexed
+# or other expressions
+task plain-path-key
+  take node, like expression
+  like text
+  # roam-reason: structural recursion over finite expression
+  # member chain
+  mark roam
+
+  sift node
+    case variable
+      take name, name variable-name
+      back variable-name
+
+    case member
+      take target, name member-target
+      take name, name member-name
+      take index, name member-index
+
+      sift member-index
+        case none
+          firm parent-key, plain-path-key(member-target)
+
+          case is-present(parent-key)
+            back '{parent-key}/{member-name}'
+
+          back ''
+
+        case some
+          back ''
+
+    miss back ''
+
+task invalidate-narrowed-type-prefix
+  take st, like rust-state
+  take target-path, like text
+
+  case is-absent(target-path)
+    back
+
+  firm prefix, '{target-path}/'
+
+  flex keys, like list text
+    make list
+
+  walk st.narrowed-type-paths.keys()
+    take key
+
+    keys.push(key)
+
+  walk keys
+    take key
+
+    case
+      or
+        is-equal(key, target-path)
+        starts-with(key, prefix)
+
+      st.narrowed-type-paths.delete(key)
+
+# a member chain. A native module alias path
+# (`fs/read-to-string`) is a Rust `::` path, a value field
+# access is `.`
+task member-path
+  take dispatch, like emit-dispatch
+  take node, like expression
+  take st, like rust-state
+  take facts, like rust-facts
+  like text
+
+  sift node
+    case member
+      take target, name member-target
+      take name, name member-name
+      take index, name member-index
+
+      firm narrowed-key, plain-path-key(node)
+
+      case
+        and
+          is-present(narrowed-key)
+          st.narrowed-type-paths.has(narrowed-key)
+
+        back st.narrowed-type-paths.get(narrowed-key)
+
+      # a `subject/field` read inside a match arm that narrowed
+      # `subject` to a case resolves to the bound local (or
+      # reads live from `subject` if the arm mutates
+      # `subject/field` via `arm-write`)
+      sift member-target
+        case variable
+          take name, name variable-name
+
+          case st.narrowing.has(variable-name)
+            flex variant, st.narrowing.get(variable-name)
+            flex field-key, '{variable-name}/{member-name}'
+
+            case st.written-arm-fields.has(field-key)
+              back
+                arm-live-read
+                  bind subject-target, member-target
+                  bind subject-name, variable-name
+                  bind variant
+                  bind field-name, member-name
+                  bind facts
+
+            case st.narrowed-fields.has(field-key)
+              back vname(st.narrowed-fields.get(field-key))
+
+        miss flex nothing, 0
+
+      flex root, root-variable(node)
+
+      # a parameter or local of the same name as a dock alias is
+      # the value, not the module
+      flex separator, '.'
+
+      case
+        and
+          is-present(root)
+          facts.aliases.has(root)
+          not(st.local-names.has(root))
+
+        save separator, '::'
+
+      # a field of a `mark shared` value is read through its
+      # handle
+      flex target-type
+        resolved-type
+          bind node, member-target
+          bind st
+          bind facts
+
+      case is-shared(target-type, facts)
+        save st.shared-reads, add(st.shared-reads, 1)
+        back '{member-path(dispatch, member-target, st, facts)}.borrow().{snake(member-name)}'
+
+      # a slot of a list in the middle of a path is that list's
+      # own view, indexed
+      flex has-index, false
+
+      sift member-index
+        case some
+          save has-index, true
+        case none
+          flex nothing, 0
+
+      flex target-kind, kind-of(target-type)
+
+      case
+        or
+          and has-index, is-equal(target-kind, 'array')
+          and
+            is-digit-text(member-name)
+            is-slot-kind(target-kind)
+
+        flex index, member-name
+
+        sift member-index
+          case some
+            take known
+
+            save index
+              dispatch-emit-expr
+                bind dispatch
+                bind node, known
+                bind st
+                bind facts
+
+          case none
+            flex nothing, 0
+
+        back '{view dispatch, member-target, st.writing-path, st, facts}[{as-usize(index)}]'
+
+      back '{member-path(dispatch, member-target, st, facts)}{separator}{snake(member-name)}'
+
+    case record
+      # a field read straight off a construction: bare, a struct
+      # literal in an `if` condition is refused
+      back '({dispatch-emit-expr(dispatch, node, st, facts)})'
+
+    miss
+      back
+        dispatch-emit-expr
+          bind dispatch
+          bind node
+          bind st
+          bind facts
+
+# the assignment target when the target is (rooted at) a mutated
+# capture: the bare variable writes through `*x.borrow_mut()`, a
+# plain field chain through `x.borrow_mut().field`. None
+# otherwise
+task cell-assign-target
+  take target, like expression
+  take st, like rust-state
+  like maybe text
+
+  sift target
+    case variable
+      take name, name variable-name
+
+      case st.cell-vars.has(variable-name)
+        flex made, '*{vname(variable-name)}.borrow_mut()'
+        back make some, made
+
+      back make none
+
+    case member
+      # renamed, so the field does not hide the target being
+      # walked
+      take target, name inner-target
+
+      flex fields, make list
+      flex at, target
+      flex walking, true
+
+      walk case, walking
+        sift at
+          case member
+            take target, name member-target
+            take name, name member-name
+            take index, name member-index
+
+            flex indexed, false
+
+            sift member-index
+              case some
+                save indexed, true
+              case none
+                flex nothing, 0
+
+            fork
+              case indexed
+                save walking, false
+              miss
+                save fields, prepend(fields, snake(member-name))
+                save at, member-target
+
+          miss save walking, false
+
+      sift at
+        case variable
+          take name, name variable-name
+
+          case
+            and
+              st.cell-vars.has(variable-name)
+              is-above(fields.length, 0)
+
+            flex made
+              '{vname(variable-name)}.borrow_mut().{join-texts(fields, '.')}'
+
+            back make some, made
+
+        miss flex nothing, 0
+
+      back make none
+
+    miss back make none
+
+task prepend, mark private
+  take values, like list text
+  take value, like text
+  like list text
+
+  flex out, make list
+  out.push(value)
+
+  walk values
+    take one
+
+    out.push(one)
+
+  back out
+
+# the bytes of a text, borrowed: a literal as it is, anything
+# else through `as_bytes`
+task bytes-of
+  take dispatch, like emit-dispatch
+  take target, like expression
+  take st, like rust-state
+  take facts, like rust-facts
+  like text
+
+  flex text
+    dispatch-emit-expr
+      bind dispatch
+      bind node, target
+      bind st
+      bind facts
+
+  sift static-text(text)
+    case some
+      take head
+      back '{head}.as_bytes()'
+    case none
+      flex nothing, 0
+
+  case is-dotted-word(text)
+    back '{text}.as_bytes()'
+
+  back '({text}).as_bytes()'
+
+task is-plain-struct-string-member, mark private
+  take target, like expression
+  take st, like rust-state
+  take facts, like rust-facts
+  like boolean
+
+  sift target
+    case member
+      take target, name member-target
+      take name, name member-name
+      take index, name member-index
+      take tag, name member-tag
+
+      case is-some-expression(member-index)
+        back false
+      case is-present(member-tag)
+        back false
+      case is-digit-text(member-name)
+        back false
+
+      firm member-type
+        resolved-type
+          bind node, target
+          bind st
+          bind facts
+
+      case is-unequal(kind-of(member-type), 'string')
+        back false
+
+      firm target-type
+        resolved-type
+          bind node, member-target
+          bind st
+          bind facts
+
+      case
+        or
+          is-unequal(kind-of(target-type), 'named')
+          is-shared(target-type, facts)
+
+        back false
+
+      firm root, plain-member-root(member-target)
+
+      case or(is-absent(root), st.narrowing.has(root))
+        back false
+
+      firm owner, named-of(target-type)
+
+      case
+        or
+          is-absent(owner)
+          not(facts.inspect-forms.has(owner))
+
+        back false
+
+      sift facts.inspect-forms.get(owner)
+        case record-type
+          take variants, name owner-variants
+          take lazy-pins, name owner-lazy-pins
+
+          case is-above(owner-variants.length, 0)
+            back false
+
+          walk owner-lazy-pins
+            take lazy-pin
+
+            case is-equal(lazy-pin.name, member-name)
+              back false
+
+          back true
+
+        miss back false
+
+    miss back false
+
+# a text borrowed as a `&str` or `&String`: a literal as it is,
+# a borrowed parameter or slice key as it is, a plain struct
+# string field as `&r.field` with zero clone, anything else
+# through `&`
+task str-of
+  take dispatch, like emit-dispatch
+  take target, like expression
+  take st, like rust-state
+  take facts, like rust-facts
+  like text
+
+  sift target
+    case string
+      take value, name string-value
+      back rust-string(string-value)
+
+    case variable
+      take name, name variable-name
+
+      case
+        and
+          st.static-str-locals.has(variable-name)
+          not(st.cell-vars.has(variable-name))
+
+        back vname(variable-name)
+
+    miss firm nothing, 0
+
+  case
+    is-readonly-text-list-read
+      bind target
+      bind st
+      bind facts
+
+    flex prev-borrow-slice, st.borrow-slice
+    save st.borrow-slice, true
+
+    flex slice-text
+      dispatch-emit-expr
+        bind dispatch
+        bind node, target
+        bind st
+        bind facts
+
+    save st.borrow-slice, prev-borrow-slice
+    back slice-text
+
+  case
+    is-plain-struct-string-member
+      bind target
+      bind st
+      bind facts
+
+    firm place
+      member-path
+        bind dispatch
+        bind node, target
+        bind st
+        bind facts
+
+    case
+      and
+        not(contains-text(place, '.borrow'))
+        not(contains-text(place, '::'))
+
+      back '&{place}'
+
+  flex text
+    dispatch-emit-expr
+      bind dispatch
+      bind node, target
+      bind st
+      bind facts
+
+  sift static-text(text)
+    case some
+      take head
+      back head
+    case none
+      flex nothing, 0
+
+  sift target
+    case variable
+      take name, name variable-name
+
+      case
+        or
+          st.borrowed-names.has(variable-name)
+          st.slice-names.has(variable-name)
+
+        back text
+
+    miss flex nothing, 0
+
+  case is-dotted-word(text)
+    back '&{text}'
+
+  back '&({text})'
+
+# a text guaranteed to have exact Rust type `&str` with zero
+# allocation (handles literals, `&str`, `&String`, and `String`
+# uniformly for comparisons, concatenation, and `match`)
+task str-slice-of
+  take dispatch, like emit-dispatch
+  take target, like expression
+  take st, like rust-state
+  take facts, like rust-facts
+  like text
+
+  sift target
+    case string
+      take value, name string-value
+      back rust-string(string-value)
+
+    case variable
+      take name, name variable-name
+
+      case
+        and
+          st.static-str-locals.has(variable-name)
+          not(st.cell-vars.has(variable-name))
+
+        back vname(variable-name)
+
+    miss firm nothing, 0
+
+  case
+    is-readonly-text-list-read
+      bind target
+      bind st
+      bind facts
+
+    back
+      str-of
+        bind dispatch
+        bind target
+        bind st
+        bind facts
+
+  firm borrowed
+    str-of
+      bind dispatch
+      bind target
+      bind st
+      bind facts
+
+  sift static-text(borrowed)
+    case some
+      take head
+      back head
+    case none
+      firm nothing, 0
+
+  back 'AsRef::<str>::as_ref({borrowed})'
+
+# a position clamped at zero: an integer literal clamped here,
+# at emit time, as JavaScript's `Math.max(Number(x), 0)`
+task at-least-zero, mark private
+  take x, like text
+  like text
+
+  case is-integer-text(x)
+    case starts-with(x, '-')
+      back '0i64'
+
+    back '{number-text(x)}i64'
+
+  back '({x}).max(0)'
+
+task wrap-list
+  take vec, like text
+  like text
+
+  back 'std::rc::Rc::new(std::cell::RefCell::new({vec}))'
+
+# raise a catchable runtime `defect` exception in the current
+# context (matching TS `__termStop` semantics)
+task defect-raise
+  take err, like text
+  take st, like rust-state
+  like text
+
+  save st.carries, true
+
+  case is-present(st.guard-label)
+    back 'break {st.guard-label} std::result::Result::Err({err})'
+
+  case
+    or
+      st.current-raising
+      is-above(st.guard-depth, 0)
+
+    back 'return std::result::Result::Err({err})'
+
+  case st.current-async
+    back 'match __term_unhandled_async({err}).await \{\}'
+
+  back '__term_unhandled({err})'
+
+# whether an expression must be bound once into a temp before a
+# multi-use collection op or loop
+task needs-target-temp
+  take node, like expression
+  take st, like rust-state
+  take facts, like rust-facts
+  like boolean
+
+  case not(is-variable(node))
+    back true
+
+  flex target-name, variable-name-of(node)
+
+  case st.cell-vars.has(target-name)
+    back true
+
+  back
+    and
+      facts.module-consts.has(target-name)
+      not(st.local-names.has(target-name))
+
+# a guarded list read expression returning the cloned/copied
+# item in bounds, or raising a catchable `defect`
+task guarded-list-read
+  take data, like text
+  take index-expr, like text
+  take suffix, like text
+  take st, like rust-state
+  like text
+
+  flex on-oob
+    defect-raise('term_defect_at("a list read at", __i, __n)', st)
+
+  back '(\{ let __i: i64 = ({index-expr}) as i64; let __got = match &({data}) \{ __r => \{ let __d = &**__r; if __i >= 0 && (__i as usize) < __d.len() \{ std::result::Result::Ok(__d[__i as usize]{suffix}) \} else \{ std::result::Result::Err(__d.len()) \} \} \}; match __got \{ std::result::Result::Ok(__v) => __v, std::result::Result::Err(__n) => {on-oob} \} \})'
+
+# the read of a module binding, by its kind: records only the
+# concrete form being cloned when `given` is known so unrelated
+# recursive forms keep `Box<T>` instead of tripping
+# `clone-generic`
+task module-read-typed
+  take name, like text
+  take given, like maybe, like type
+  take st, like rust-state
+  take facts, like rust-facts
+  like text
+
+  case facts.scalar-consts.has(name)
+    case facts.text-consts.has(name)
+      back '{module-const-name(name)}.to_string()'
+
+    back module-const-name(name)
+
+  note-clone(given, st, facts)
+
+  case facts.module-slots.has(name)
+    back '{module-const-name(name)}.with(|v| v.borrow().clone().unwrap())'
+  case facts.module-statics.has(name)
+    back '(*{module-const-name(name)}).clone()'
+
+  back '{module-const-name(name)}.with(|v| v.clone())'
+
+task module-read
+  take name, like text
+  take st, like rust-state
+  take facts, like rust-facts
+  like text
+
+  flex absent, make none
+
+  back
+    module-read-typed
+      bind name
+      bind given, absent
+      bind st
+      bind facts
+
+# local variables whose value is handed to a raising record
+# field or raising call slot in the current body, so a
+# `save f, task ...` local closure is emitted raising natively
+# (propagating errors cleanly instead of aborting via
+# `__term_unhandled`)
+task collect-local-raising-slots
+  take body, like list statement
+  take facts, like rust-facts
+  like hash
+    like text
+    like type
+
+  flex out, make hash
+
+  walk statement-handles(body)
+    take handle
+
+    collect-raising-slots-in
+      bind handle
+      bind facts
+      bind out
+
+  back out
+
+task collect-raising-slots-in, mark private
+  take handle, like node-handle
+  take facts, like rust-facts
+  take out
+    like hash
+      like text
+      like type
+
+  sift handle
+    case expression-handle
+      take held
+
+      sift held
+        case closure
+          back
+
+        case record
+          take name, name record-name
+          take fields, name record-fields
+
+          case facts.record-fields.has(record-name)
+            flex declared, facts.record-fields.get(record-name)
+
+            walk record-fields
+              take field
+
+              flex var-name, variable-name-of(field.value)
+
+              fork
+                case is-present(var-name)
+                  walk declared
+                    take one
+
+                    case
+                      and
+                        is-equal(one.name, field.name)
+                        type-raises(make some, one.type)
+
+                      out.set(var-name, one.type)
+                miss
+                  # also unwrap `Maybe::some { value: fn-var }`
+                  # into a `maybe<raising-fn>` field
+                  sift field.value
+                    case record
+                      take name, name inner-record-name
+                      take fields, name inner-fields
+
+                      case
+                        and
+                          is-equal(inner-record-name, 'some')
+                          is-equal(inner-fields.length, 1)
+
+                        flex wrapped-var, variable-name-of(get(inner-fields, 0).value)
+
+                        case is-present(wrapped-var)
+                          walk declared
+                            take one
+
+                            case is-equal(one.name, field.name)
+                              sift one.type
+                                case named
+                                  take name, name type-name
+                                  take args, name type-args
+
+                                  case
+                                    and
+                                      is-equal(type-name, 'maybe')
+                                      is-equal(type-args.length, 1)
+
+                                    flex inner-type, get(type-args, 0)
+
+                                    case type-raises make some, inner-type
+                                      out.set(wrapped-var, inner-type)
+
+                                miss flex nothing, 0
+
+                    miss flex nothing, 0
+
+          case facts.variant-types.has(record-name)
+            flex vtypes, facts.variant-types.get(record-name)
+
+            walk record-fields
+              take field
+
+              flex var-name, variable-name-of(field.value)
+
+              case and(is-present(var-name), vtypes.has(field.name))
+                flex slot-type, vtypes.get(field.name)
+
+                case type-raises make some, slot-type
+                  out.set(var-name, slot-type)
+
+        case call
+          take callee, name call-callee
+          take args, name call-args
+
+          flex callee-name, variable-name-of(call-callee)
+
+          case
+            and
+              is-present(callee-name)
+              facts.function-params.has(callee-name)
+
+            flex params, facts.function-params.get(callee-name)
+
+            walk call-args
+              take arg
+              take at
+
+              flex var-name, variable-name-of(arg)
+
+              case
+                and
+                  is-present(var-name)
+                  is-below(at, params.length)
+
+                flex param-type, get(params, at)
+
+                sift param-type
+                  case some
+                    take known
+
+                    case type-raises(param-type)
+                      out.set(var-name, known)
+
+                  case none
+                    flex nothing, 0
+
+        miss flex nothing, 0
+
+    miss flex nothing, 0
+
+  walk node-children(handle, type-and-span())
+    take child
+
+    collect-raising-slots-in
+      bind handle, child
+      bind facts
+      bind out
+
+# whether a body can raise, by what it calls and what it writes:
+# an answer that is too wide only picks the raising instance and
+# an `Ok`, never another meaning
+task body-may-raise
+  take body, like list statement
+  take st, like rust-state
+  take facts, like rust-facts
+  like boolean
+
+  walk names-of-body(body)
+    take name
+
+    case
+      or
+        and
+          facts.raising.has(name)
+          not(st.current-params.has(name))
+          not(st.local-names.has(name))
+        st.raising-slots.has(name)
+
+      back true
+
+  walk statement-handles(body)
+    take handle
+
+    case handle-may-raise(handle)
+      back true
+
+  back false
+
+task handle-may-raise, mark private
+  take handle, like node-handle
+  like boolean
+
+  sift handle
+    case statement-handle
+      take held
+
+      sift held
+        case throw
+          back true
+        miss flex nothing, 0
+
+    case expression-handle
+      take held
+
+      sift held
+        case call
+          take callee, name call-callee
+
+          sift call-callee
+            case member
+              case type-raises(expression-type(call-callee))
+                back true
+            miss flex nothing, 0
+
+        miss flex nothing, 0
+
+    miss flex nothing, 0
+
+  walk node-children(handle, type-and-span())
+    take child
+
+    case handle-may-raise(child)
+      back true
+
+  back false
+
+# whether a value put in a task-typed place can raise when
+# called
+task value-raises
+  take value, like expression
+  take st, like rust-state
+  take facts, like rust-facts
+  like boolean
+
+  sift value
+    case variable
+      take name, name variable-name
+
+      case st.raising-slots.has(variable-name)
+        back true
+      case st.non-raising-closures.has(variable-name)
+        back false
+
+      case
+        and
+          not(st.local-names.has(variable-name))
+          facts.raising.has(variable-name)
+
+        back true
+
+    case closure
+      take params, name closure-params
+      take body, name closure-body
+
+      back
+        body-may-raise
+          bind body, closure-body
+          bind st
+          bind facts
+
+    miss flex nothing, 0
+
+  back type-raises(expression-type(value))
+
+# a call through a task-typed place that answers `Result`: a
+# parameter of a raising instance, a slot that declares a set
+task slot-call-raises
+  take node, like expression
+  take st, like rust-state
+  like boolean
+
+  sift node
+    case call
+      take callee, name call-callee
+
+      sift call-callee
+        case variable
+          take name, name variable-name
+
+          case st.raising-slots.has(variable-name)
+            back true
+          case st.non-raising-closures.has(variable-name)
+            back false
+
+          back
+            and
+              st.local-names.has(variable-name)
+              type-raises(expression-type(call-callee))
+
+        case member
+          back type-raises(expression-type(call-callee))
+        miss back false
+
+    miss back false
+
+# a call that passes a raising value into a task-typed parameter
+# calls the callee's `-raising` instance so the task's `?` fits
+# the `Result` carrier it asks of that place (decision 089 rule
+# 5). Any other call as it is
+task raising-instance
+  take node, like expression
+  take st, like rust-state
+  take facts, like rust-facts
+  like expression
+
+  sift node
+    case call
+      take callee, name call-callee
+      take args, name call-args
+      take span, name call-span
+      take type, name call-type
+      take names, name call-names
+      take lean, name call-lean
+      take lean-names, name call-lean-names
+      take lean-aliases, name call-lean-aliases
+      take background, name call-background
+      take into, name call-into
+      take propagate, name call-propagate
+      take site, name call-site
+      take lean-shaped, name call-lean-shaped
+      take printed, name call-printed
+      take place-row, name call-place-row
+      take spreads, name call-spreads
+      take lace-call, name call-lace-call
+      take lace-into, name call-lace-into
+      take command-spec, name call-command-spec
+
+      sift call-callee
+        case variable
+          take name, name variable-name
+          take span, name callee-span
+          take type, name callee-type
+          take binding, name callee-binding
+          take alias, name callee-alias
+          take place-row, name callee-place-row
+
+          case
+            or
+              st.local-names.has(variable-name)
+              not(facts.passes.has(variable-name))
+
+            back node
+
+          flex wanted, false
+
+          walk facts.passes.get(variable-name)
+            take at
+
+            case is-below(at, call-args.length)
+              case
+                value-raises
+                  bind value, get(call-args, at)
+                  bind st
+                  bind facts
+
+                save wanted, true
+
+          case not(wanted)
+            back node
+
+          add-text(st.raising-tasks, variable-name)
+
+          firm renamed
+            make expression.variable
+              bind name, '{variable-name}-raising'
+              bind span, callee-span
+              bind type, callee-type
+              bind binding, callee-binding
+              bind alias, callee-alias
+              bind place-row, callee-place-row
+
+          back
+            make expression.call
+              bind callee, renamed
+              bind args, call-args
+              bind span, call-span
+              bind type, call-type
+              bind names, call-names
+              bind lean, call-lean
+              bind lean-names, call-lean-names
+              bind lean-aliases, call-lean-aliases
+              bind background, call-background
+              bind into, call-into
+              bind propagate, call-propagate
+              bind site, call-site
+              bind lean-shaped, call-lean-shaped
+              bind printed, call-printed
+              bind place-row, call-place-row
+              bind spreads, call-spreads
+              bind lace-call, call-lace-call
+              bind lace-into, call-lace-into
+              bind command-spec, call-command-spec
+
+        miss back node
+
+    miss back node
+
+# a value handed to a place whose raising differs from its own:
+# `Ok` around an infallible one, and a raising one into a job's
+# slot, where the raise unwinds to the job
+task slot-adapter
+  take rendered, like text
+  take slot, like maybe, like type
+  take to-raising, like boolean
+  take facts, like rust-facts
+  like text
+
+  sift slot
+    case some
+      take known
+
+      sift known
+        case function
+          take params, name fn-params
+          take result, name fn-result
+
+          flex is-async, false
+
+          walk effects
+            take effect
+
+            case is-equal(effect, 'async')
+              save is-async, true
+
+          flex names, make list
+          flex typed, make list
+
+          walk fn-params
+            take param
+            take at
+
+            names.push('a{at}')
+            typed.push('a{at}: {spell-type(param, facts)}')
+
+          flex args, join-texts(names, ', ')
+          flex params, join-texts(typed, ', ')
+          flex answer, spell-type(fn-result, facts)
+          flex spelled-answer, answer
+
+          case to-raising
+            save spelled-answer, 'std::result::Result<{answer}, TermException>'
+
+          flex held-value, '({rendered}).clone()'
+
+          fork
+            case ends-with(rendered, '.clone()')
+              save held-value, rendered
+            miss
+              case is-path(rendered)
+                save held-value, '{rendered}.clone()'
+
+          case is-async
+            flex inner
+              'match __slot_inner({args}).await \{ std::result::Result::Ok(__v) => __v, std::result::Result::Err(e) => match __term_unhandled_async(e).await \{\} \}'
+
+            case to-raising
+              save inner, 'std::result::Result::Ok(__slot_inner({args}).await)'
+
+            back '\{ let __slot_value = {held-value}; std::rc::Rc::new(move |{params}| -> std::pin::Pin<std::boxed::Box<dyn std::future::Future<Output = {spelled-answer}\>\>\> \{ let __slot_inner = __slot_value.clone(); std::boxed::Box::pin(async move \{ {inner} \}) \}) \}'
+
+          flex inner
+            '__slot_value({args}).unwrap_or_else(|e| __term_unhandled(e))'
+
+          case to-raising
+            save inner, 'std::result::Result::Ok(__slot_value({args}))'
+
+          back '\{ let __slot_value = {held-value}; std::rc::Rc::new(move |{params}| -> {spelled-answer} \{ {inner} \}) \}'
+
+        miss back rendered
+
+    case none
+      back rendered
+
+task finish-owned-expression
+  take rendered, like text
+  take st, like rust-state
+  like text
+
+  save st.last-expression-owned, true
+  back rendered
+
+task finish-place-expression
+  take rendered, like text
+  take st, like rust-state
+  like text
+
+  save st.last-expression-owned, false
+  back rendered
+
+# whether an expression is a concrete caught-exception prop read
+# (`problem/link/reason`), which `caught-prop` renders directly
+# at its concrete field type (e.g. `String`) rather than
+# `Rc<dyn Any>` even when the exception is `like dynamic`
+task is-caught-prop-expr
+  take node, like expression
+  like boolean
+
+  sift node
+    case member
+      take target, name member-target
+      take name, name member-name
+      take index, name member-index
+
+      sift member-index
+        case some
+          back false
+
+        case none
+          sift caught-carrier-of(member-target)
+            case some
+              back true
+            case none
+              back false
+
+    miss back false
+
+# the empty value of a left-out field or argument: a record form
+# is built whole from its own fields' empty values, as a
+# construction that leaves them all out is, since rustc has no
+# integer for a struct (E0308 expected `SnapshotAsk`, found
+# integer: `snapshots: 0`, `async_: 0`, `report: 0`, item
+# term-self-host-001-1102). A form already being built further
+# out (a record that holds itself) keeps the scalar answer of
+# rust-tables `empty-of`
+task left-out-empty
+  take given, like maybe, like type
+  take facts, like rust-facts
+  take seen, like list text
+  like text
+
+  sift given
+    case some
+      take known
+
+      sift known
+        case function
+          take params, name fn-params
+          take result, name fn-result
+          take effects, name fn-effects
+
+          flex param-parts, make list
+
+          walk fn-params
+            take p
+
+            param-parts.push('_: {spell-type(p, facts)}')
+
+          flex body-text
+            left-out-empty
+              make some, fn-result
+              facts
+              seen
+
+          flex is-async, false
+          flex raises, false
+
+          walk fn-effects
+            take eff
+
+            case is-equal(eff, 'async')
+              save is-async, true
+
+            case
+              and
+                is-unequal(eff, 'halt kink')
+                starts-with(eff, 'halt ')
+
+              save raises, true
+
+          case raises
+            firm ok-body-text, 'std::result::Result::Ok({body-text})'
+            save body-text, ok-body-text
+
+          case is-async
+            firm pinned-body-text, 'Box::pin(async move \{ {body-text} \})'
+            save body-text, pinned-body-text
+
+          back '(std::rc::Rc::new(|{join-texts(param-parts, ', ')}| {body-text}) as {spell-type(known, facts)})'
+
+        miss flex nothing, 0
+
+    case none
+      flex nothing, 0
+
+  flex name, named-of(given)
+
+  case
+    or
+      is-absent(name)
+      not(facts.record-fields.has(name))
+      has-text(seen, name)
+
+    back empty-of(given)
+
+  flex inner-seen, make list
+
+  walk seen
+    take one
+
+    inner-seen.push(one)
+
+  inner-seen.push(name)
+
+  flex parts, make list
+
+  walk facts.record-fields.get(name)
+    take field
+
+    flex empty, ''
+
+    fork
+      case facts.field-lists.has('{name}/{field.name}')
+        save empty, 'Vec::new()'
+      miss
+        save empty
+          left-out-empty
+            make some, field.type
+            facts
+            inner-seen
+
+    parts.push('{snake(field.name)}: {empty}')
+
+  case facts.phantom-forms.has(name)
+    parts.push('_marker: std::marker::PhantomData')
+
+  flex built, '{pascal(name)} \{\}'
+
+  case is-above(parts.length, 0)
+    save built, '{pascal(name)} \{ {join-texts(parts, ', ')} \}'
+
+  case facts.context.shared-forms.has(name)
+    back 'TermShared::new({built})'
+
+  back built
+
+# the caught value whose `link` this is: `problem` in
+# `problem/link`, when `problem` is an `exception`
+task caught-carrier-of
+  take node, like expression
+  like maybe expression
+
+  sift node
+    case member
+      take target, name member-target
+      take name, name member-name
+
+      case
+        and
+          is-equal(member-name, 'link')
+          is-equal(named-of(expression-type(member-target)), 'exception')
+
+        back make some, member-target
+
+    miss flex nothing, 0
+
+  back make none

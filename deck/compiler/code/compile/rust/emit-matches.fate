@@ -1,0 +1,1818 @@
+# Rust pattern-matching, type-downcast, exception-arm, and
+# destructuring case-arm emission.
+
+load @fate/base/list
+  find list
+  find get
+
+load @fate/base/maybe
+  find maybe
+
+load @fate/base/text
+  find substring
+  find starts-with
+  find ends-with
+  find last-index-of
+
+load @fate/base/text/unicode
+  find to-runes
+  find from-runes
+
+load @fate/compiler/parser/diagnostic
+  find span
+
+load @fate/compiler/compile/node
+  find type
+  find expression
+  find statement
+  find expression-type
+  find match-case
+  find exception-arm
+
+load @fate/compiler/compile/node/children
+  find node-handle
+  find node-children
+
+load ./names
+  find snake
+  find vname
+  find pascal
+  find borrows-at-tail
+  find json-text
+
+load ./forms
+  find is-erased-maybe-type
+
+load @fate/compiler/compile/backend/shapes
+  find reassigned
+
+load @fate/compiler/compile/backend/names
+  find assigns-name
+
+load @fate/compiler/check/arm
+  find arm-locals-mapped
+  find arm-local
+
+load @fate/compiler/base/collection-helpers
+  find has-text
+  find add-text
+  find join-texts
+
+load @fate/compiler/compile/node/query
+  find variable-name-of
+  find arm-binds
+  find arm-bind-fields
+
+load @fate/compiler/compile/emit-helpers
+  find type-and-span
+
+load ./emit-support
+  find rust-type-arm-labels
+  find rust-facts
+  find rust-state
+  find pad
+  find copy-flags
+  find copy-texts
+  find copy-booleans
+  find kind-of
+  find kind-of-node
+  find named-of
+  find copy-type
+  find word-code
+  find borrows
+  find is-in-statements
+  find mut-of
+  find payload-of
+  find is-reusable
+  find is-shared
+  find spell-type
+  find walked-type
+  find statement-handles
+  find names-of-body
+  find shadow-cells
+  find shadow-local-bindings
+  find restore-local-bindings
+  find whitespace-code
+  find js-trim
+  find terminator-code
+  find let-line
+  find named-type
+  find plain-member-root
+  find otherwise-body
+  find rust-raised-form
+  find rust-identity-guard
+  find boolean-labels
+  find arm-scene
+  find unboxed
+  find emit-dispatch
+  find dispatch-emit-expr
+  find dispatch-emit-block
+
+load ./emit-places
+  find note-clone
+  find last-move
+  find is-some-slot
+  find plain-path-key
+  find str-slice-of
+
+task has-terminator, mark private
+  take text, like text
+  like boolean
+
+  walk to-runes(text)
+    take code
+
+    case terminator-code(code)
+      back true
+
+  back false
+
+task let-line-of, mark private
+  take line, like text
+  like maybe let-line
+
+  flex codes, to-runes(line)
+  flex at, 0
+
+  walk case
+    and
+      is-below(at, codes.length)
+      whitespace-code(get(codes, at))
+
+    save at, add(at, 1)
+
+  flex rest
+    from-runes
+      slice-codes
+        bind codes
+        bind from, at
+        bind to, codes.length
+
+  case not(starts-with(rest, 'let '))
+    back make none
+
+  flex rest-codes, to-runes(rest)
+  flex k, 4
+
+  walk case
+    and
+      is-below(k, rest-codes.length)
+      word-code(get(rest-codes, k))
+
+    save k, add(k, 1)
+
+  case is-equal(k, 4)
+    back make none
+
+  flex name
+    from-runes
+      slice-codes
+        bind codes, rest-codes
+        bind from, 4
+        bind to, k
+
+  flex after
+    from-runes
+      slice-codes
+        bind codes, rest-codes
+        bind from, k
+        bind to, rest-codes.length
+
+  case not(starts-with(after, ' = '))
+    back make none
+
+  flex tail
+    substring
+      bind value, after
+      bind start-index, 3
+      bind end-index, after.length
+
+  case
+    or
+      not(ends-with(tail, ';'))
+      is-below(tail.length, 2)
+
+    back make none
+
+  flex value, substring(tail, 0, subtract(tail.length, 1))
+
+  case has-terminator(value)
+    back make none
+
+  flex found
+    make let-line
+      bind name
+      bind value
+
+  back make some, found
+
+task slice-codes, mark private
+  take codes, like list number
+  take from, like number
+  take to, like number
+  like list number
+
+  flex out, make list
+  flex at, from
+
+  walk case, is-below(at, to)
+    out.push(get(codes, at))
+
+    save at, add(at, 1)
+
+  back out
+
+# a type arm's downcast: the Rust type a box holds the value as,
+# and how the value is copied out
+task downcast-type, mark private
+  take label, like text
+  like text
+
+  case is-equal(label, 'float')
+    back 'f64'
+  case is-equal(label, 'text')
+    back 'String'
+  case is-equal(label, 'boolean')
+    back 'bool'
+
+  back 'i64'
+
+task downcast-out, mark private
+  take label, like text
+  like text
+
+  case is-equal(label, 'text')
+    back '__v.clone()'
+
+  back '*__v'
+
+task is-type-arm-label, mark private
+  take label, like text
+  like boolean
+
+  back rust-type-arm-labels.has(label)
+
+# an `unknown` narrowed by type: the boxed `Rc<dyn Any>` asked
+# for each type by `downcast_ref`, the value copied out under
+# the subject's own name or the arm's `link`
+task emit-type-arms, mark private
+  take dispatch, like emit-dispatch
+  take subject, like expression
+  take cases, like list match-case
+  take otherwise, like maybe list(statement)
+  take depth, like number
+  take st, like rust-state
+  take facts, like rust-facts
+  like text
+
+  flex held, '__at{depth}'
+  flex shadow, variable-name-of(subject)
+  firm subject-path, plain-path-key(subject)
+
+  firm narrow-member-path
+    and(is-absent(shadow), is-present(subject-path))
+
+  flex arms, make list
+
+  walk cases
+    take branch
+
+    flex name, shadow
+    flex binds, arm-binds(branch)
+
+    case is-above(binds.length, 0)
+      save name, binds.get(0)
+
+    # a label that names no type has no downcast: the original
+    # read a field of the missing entry and threw, the bind's
+    # `out` first where there is a name to bind, else the `type`
+    # a form, a list or a hash carries the type the checker
+    # wrote for it, downcast to its own Rust spelling (the one
+    # the box was made from) and cloned out, as text is
+    flex tested, downcast-type(branch.label)
+    flex out, downcast-out(branch.label)
+    flex typed, false
+    flex arm-type, branch.type
+
+    sift arm-type
+      case some
+        take known
+
+        save tested, spell-type(known, facts)
+        save out, '__v.clone()'
+        save typed, true
+
+      case none
+        flex nothing, 0
+
+    case
+      and
+        not(typed)
+        not(is-type-arm-label(branch.label))
+
+      flex missing, 'type'
+
+      case is-present(name)
+        save missing, 'out'
+
+      flex stopped
+        facts.fail 'Cannot read properties of undefined (reading \'{missing}\')'
+
+    flex binding, ''
+    flex arm-shadow, make list
+    flex outer-narrowed-type-paths, st.narrowed-type-paths
+
+    fork
+      case is-present(name)
+        arm-shadow.push(name)
+
+        save binding
+          '{pad(add(depth, 2))}let {mut-of(name, st)}{vname(name)} = {out};\n'
+      case narrow-member-path
+        firm narrow-local, '__narrow{depth}'
+        flex next-narrowed-paths, copy-texts(st.narrowed-type-paths)
+
+        next-narrowed-paths.set(subject-path, narrow-local)
+
+        save st.narrowed-type-paths, next-narrowed-paths
+        save binding, '{pad(add(depth, 2))}let {narrow-local} = {out};\n'
+
+    flex outer-cells, shadow-cells(arm-shadow, st)
+    firm outer-bindings, shadow-local-bindings(arm-shadow, st)
+
+    flex inner
+      dispatch-emit-block(dispatch, branch.body, add(depth, 2), st, facts)
+
+    restore-local-bindings(outer-bindings, st)
+
+    save st.cell-vars, outer-cells
+    save st.narrowed-type-paths, outer-narrowed-type-paths
+
+    arms.push 'if let Some(__v) = {held}.downcast_ref::<{tested}\>() \{\n{binding}{inner}\n{pad(add(depth, 1))}\}'
+
+  flex rest, ''
+
+  sift otherwise
+    case some
+      take known
+
+      save rest
+        ' else \{\n{dispatch-emit-block(dispatch, known, add(depth, 2), st, facts)}\n{pad(add(depth, 1))}\}'
+
+    case none
+      flex nothing, 0
+
+  flex value
+    dispatch-emit-expr
+      bind dispatch
+      bind node, subject
+      bind st
+      bind facts
+
+  back '\{\n{pad(add(depth, 1))}let {held} = {value}.clone();\n{pad(add(depth, 1))}{join-texts(arms, ' else ')}{rest}\n{pad(depth)}\}'
+
+task find-exception-arm, mark private
+  take arms, like list exception-arm
+  take label, like text
+  like exception-arm
+
+  walk arms
+    take arm
+
+    case is-equal(arm.label, label)
+      back arm
+
+  back get(arms, 0)
+
+# a fork case over a caught `TermException`: matched on `form`,
+# the record recovered from `base` by its form
+task emit-exception-arms, mark private
+  take dispatch, like emit-dispatch
+  take subject, like expression
+  take cases, like list match-case
+  take otherwise, like maybe list(statement)
+  take exception-arms, like list exception-arm
+  take depth, like number
+  take st, like rust-state
+  take facts, like rust-facts
+  like text
+
+  flex carrier
+    dispatch-emit-expr
+      bind dispatch
+      bind node, subject
+      bind st
+      bind facts
+
+  flex arms, make list
+
+  walk cases
+    take branch
+
+    flex arm, find-exception-arm(exception-arms, branch.label)
+
+    # only the fields the arm reads, asked of the program and
+    # not of the emitted text
+    flex read, names-of-body(branch.body)
+    flex fields, make list
+
+    walk arm.shared
+      take one
+
+      fields.push(one)
+
+    walk arm.link
+      take one
+
+      fields.push(one)
+
+    flex mapped-locals
+      arm-locals-mapped(fields, arm-binds(branch), arm-bind-fields(branch))
+
+    flex arm-cell-shadows, make list
+
+    walk mapped-locals
+      take local
+
+      arm-cell-shadows.push(local.local)
+
+    flex outer-cells, shadow-cells(arm-cell-shadows, st)
+    firm outer-bindings, shadow-local-bindings(arm-cell-shadows, st)
+
+    flex body-text
+      dispatch-emit-block(dispatch, branch.body, add(depth, 2), st, facts)
+
+    restore-local-bindings(outer-bindings, st)
+
+    save st.cell-vars, outer-cells
+    flex lines, make list
+
+    walk mapped-locals
+      take local
+
+      case has-text(read, local.local)
+        fork
+          case has-text(arm.link, local.field)
+            lines.push '{pad(add(depth, 2))}let {vname(local.local)} = {carrier}.base.downcast_ref::<{pascal(branch.label)}\>().unwrap().link.{snake(local.field)}.clone();'
+          miss
+            lines.push '{pad(add(depth, 2))}let {vname(local.local)} = {carrier}.{snake(local.field)}.clone();'
+
+    # its fields are cloned out of the carrier: the exception's
+    # form is cloned
+    case is-above(lines.length, 0)
+      note-clone(named-type(branch.label), st, facts)
+
+    lines.push(body-text)
+
+    flex arm-lines, make list
+
+    arm-lines.push '{pad(add(depth, 1))}{json-text(rust-raised-form(branch.label))}{rust-identity-guard(carrier, arm.identity)} => \{'
+    arm-lines.push(join-texts(lines, '\n'))
+    arm-lines.push('{pad(add(depth, 1))}\}')
+    arms.push(join-texts(arm-lines, '\n'))
+
+  flex rest, ''
+
+  sift otherwise
+    case some
+      take known
+
+      save rest
+        '\n{dispatch-emit-block(dispatch, known, add(depth, 2), st, facts)}\n{pad(add(depth, 1))}'
+
+    case none
+      flex nothing, 0
+
+  arms.push('{pad(add(depth, 1))}_ => \{{rest}\}')
+  back 'match {carrier}.form.as_str() \{\n{join-texts(arms, '\n')}\n{pad(depth)}\}'
+
+task arm-reads, mark private
+  take named, like list text
+  take local, like text
+  take scene, like arm-scene
+  like boolean
+
+  case has-text(named, local)
+    back true
+
+  back
+    and
+      is-present(scene.subject-var)
+      has-text(named, scene.subject-var)
+
+# a case held by payload binds its box and destructures it with
+# the fields' own pattern: in place under a borrowed or a
+# referenced subject, by value otherwise, through `term_open_`
+# when the form's boxes are reused
+task unbox-arm, mark private
+  take payload, like maybe text
+  take owner, like text
+  take field-pattern, like text
+  take bound, like boolean
+  take scene, like arm-scene
+  take st, like rust-state
+  take facts, like rust-facts
+  like unboxed
+
+  flex lines, make list
+
+  sift payload
+    case some
+      take payload-name
+
+      case not(bound)
+        back
+          make unboxed
+            bind arm, '(_)'
+            bind lines
+
+      flex source, 'std::rc::Rc::unwrap_or_clone(__node)'
+
+      fork
+        case or(scene.borrowed-subject, scene.referenced)
+          save source, '&**__node'
+        miss
+          fork
+            case is-reusable(owner, facts)
+              add-text(st.reuse-opened, owner)
+
+              save source, 'term_open_{snake(owner)}(__node)'
+            miss
+              case facts.boxed-forms.has(owner)
+                save source, '*__node'
+
+      lines.push '{pad(add(scene.depth, 2))}let {payload-name}{field-pattern} = {source};'
+
+      back
+        make unboxed
+          bind arm, '(__node)'
+          bind lines
+
+    case none
+      back
+        make unboxed
+          bind arm, field-pattern
+          bind lines
+
+task field-type-in, mark private
+  take types
+    like hash
+      like text
+      like type
+  take field, like text
+  like maybe, like type
+
+  case types.has(field)
+    flex known, types.get(field)
+    back make some, known
+
+  back make none
+
+# a case field's type in one arm: a field typed by its form's
+# own parameter (`maybe`'s `value`, `like t`) is the subject's
+# type argument in that place, so a `maybe number` arm knows its
+# `value` is a number and copies it out of a borrowed subject
+# (seam-0020). Any other field is its declared type
+task arm-field-type, mark private
+  take given, like maybe, like type
+  take owner, like text
+  take subject-type, like maybe, like type
+  take facts, like rust-facts
+  like maybe, like type
+
+  flex wanted, ''
+
+  sift given
+    case some
+      take known
+
+      sift known
+        case named
+          take name, name param-name
+          save wanted, param-name
+        miss back given
+
+    case none
+      back given
+
+  case not(facts.inspect-forms.has(owner))
+    back given
+
+  flex at, -1
+  flex declared, facts.inspect-forms.get(owner)
+
+  sift declared
+    case record-type
+      take name, name form-name
+      take params, name form-params
+
+      walk form-params
+        take one
+        take index
+
+        case is-equal(one, wanted)
+          save at, index
+
+    miss back given
+
+  case is-below(at, 0)
+    back given
+
+  sift subject-type
+    case some
+      take subject
+
+      sift subject
+        case named
+          take name, name subject-name
+          take args, name subject-args
+
+          # a `need false` list, read only by walking it: its
+          # length read is lowered to a defaulting write
+          # (`subject.args ??= []`) into the program the
+          # compiler reads (count-defaulting-writes)
+          walk subject-args
+            take placed
+            take index
+
+            case is-equal(index, at)
+              back make some, placed
+
+        miss flex nothing, 0
+
+    case none
+      flex nothing, 0
+
+  back given
+
+# the same test `borrowedRecords` makes: a field whose type is a
+# record, not a `mark shared` handle
+task is-record-field, mark private
+  take types
+    like hash
+      like text
+      like type
+  take field, like text
+  take facts, like rust-facts
+  like boolean
+
+  flex given, field-type-in(types, field)
+
+  case is-equal(kind-of(given), 'named')
+    back facts.plain-records.has(named-of(given))
+
+  back false
+
+task field-binding, mark private
+  take field, like text
+  take local, like text
+  like text
+
+  flex field-name, snake(field)
+  flex local-name, vname(local)
+
+  case is-equal(field-name, local-name)
+    back field-name
+
+  back '{field-name}: {local-name}'
+
+task braced-pattern, mark private
+  take parts, like list text
+  take short, like boolean
+  like text
+
+  case short
+    parts.push('..')
+
+  back ' \{ {join-texts(parts, ', ')} \}'
+
+# `(^|\n)<pad>return (.*);$` on an arm's text: its last line, a
+# `return` at the arm's depth, answers its value
+task tail-arm, mark private
+  take text, like text
+  take depth, like number
+  like text
+
+  flex start, add(last-index-of(text, '\n'), 1)
+
+  flex line
+    substring
+      bind value, text
+      bind start-index, start
+      bind end-index, text.length
+
+  flex marker, '{pad(add(depth, 2))}return '
+
+  case
+    or
+      not(starts-with(line, marker))
+      not(ends-with(line, ';'))
+
+    back text
+
+  case is-below(line.length, add(marker.length, 1))
+    back text
+
+  flex value, substring(line, marker.length, subtract(line.length, 1))
+
+  case has-terminator(value)
+    back text
+  case borrows-at-tail(value)
+    back text
+
+  back '{substring(text, 0, start)}{pad(add(depth, 2))}{value}'
+
+# field names read via `subject/field` inside an arm body
+task read-subject-fields-into, mark private
+  take roots, like list node-handle
+  take subject-var, like text
+  take fields, like list text
+  take out, like list text
+
+  walk roots
+    take handle
+
+    sift handle
+      case expression-handle
+        take expr-node
+
+        sift expr-node
+          case member
+            take target, name member-target
+            take name, name member-name
+
+            case
+              and
+                is-equal(variable-name-of(member-target), subject-var)
+                has-text(fields, member-name)
+
+              add-text(out, member-name)
+
+          miss flex nothing, 0
+
+      miss flex nothing, 0
+
+    read-subject-fields-into node-children(handle, type-and-span())
+      subject-var
+      fields
+      out
+
+# first field under `subject-var` in a nested member chain
+# (`subject-var/<field>/...`, depth >= 2)
+task nested-subject-field, mark private
+  take expr, like expression
+  take subject-var, like text
+  like text
+
+  sift expr
+    case member
+      take target, name member-target
+      take name, name member-name
+
+      sift member-target
+        case member
+          take target, name inner-target
+          take name, name inner-name
+
+          case is-equal(variable-name-of(inner-target), subject-var)
+            back inner-name
+
+          back nested-subject-field(member-target, subject-var)
+
+        miss back ''
+
+    miss back ''
+
+# field names written via a nested path `save subject/field/...`
+# inside an arm body (e.g. `save one/span/file, ...`):
+# `member-path` lowers `subject/field` to the arm local, so that
+# local must be declared `mut`
+task written-nested-subject-fields-into, mark private
+  take roots, like list node-handle
+  take subject-var, like text
+  take out, like list text
+
+  walk roots
+    take handle
+
+    sift handle
+      case statement-handle
+        take stmt-node
+
+        sift stmt-node
+          case assign
+            take target, name assign-target
+
+            flex field, nested-subject-field(assign-target, subject-var)
+
+            case is-present(field)
+              add-text(out, field)
+
+          miss flex nothing, 0
+
+      miss flex nothing, 0
+
+    written-nested-subject-fields-into
+      node-children(handle, type-and-span())
+      subject-var
+      out
+
+# field names written via `save subject/field, ...` inside an
+# arm body
+task written-subject-fields-into, mark private
+  take roots, like list node-handle
+  take subject-var, like text
+  take out, like list text
+
+  walk roots
+    take handle
+
+    sift handle
+      case statement-handle
+        take stmt-node
+
+        sift stmt-node
+          case assign
+            take target, name assign-target
+
+            sift assign-target
+              case member
+                take target, name member-target
+                take name, name member-name
+
+                case is-equal(variable-name-of(member-target), subject-var)
+                  add-text(out, member-name)
+
+              miss flex nothing, 0
+
+          miss flex nothing, 0
+
+      miss flex nothing, 0
+
+    written-subject-fields-into node-children(handle, type-and-span())
+      subject-var
+      out
+
+task emit-case-arm, mark private
+  take dispatch, like emit-dispatch
+  take branch, like match-case
+  take scene, like arm-scene
+  take st, like rust-state
+  take facts, like rust-facts
+  like text
+
+  flex depth, scene.depth
+  flex label, branch.label
+  flex type-name, named-of(scene.subject-type)
+  flex owner, ''
+
+  case facts.variant-owner.has(label)
+    save owner, facts.variant-owner.get(label)
+
+  case
+    and
+      is-present(type-name)
+      facts.variant-owners.has(label)
+
+    case has-text(facts.variant-owners.get(label), type-name)
+      save owner, type-name
+
+  # the case of the subject's own form, where two forms name a
+  # case alike
+  flex fields, make list
+  flex case-key, '{owner}/{label}'
+
+  fork
+    case facts.case-field-names.has(case-key)
+      save fields, facts.case-field-names.get(case-key)
+    miss
+      case facts.variant-fields.has(label)
+        save fields, facts.variant-fields.get(label)
+
+  flex locals
+    arm-locals-mapped(fields, arm-binds(branch), arm-bind-fields(branch))
+
+  # an arm that wrote explicit `link`s for some fields may still
+  # read another case field via `subject/field`: bind it too
+  flex subject-var, scene.subject-var
+
+  case
+    and
+      is-present(subject-var)
+      is-above(fields.length, 0)
+
+    flex extra-reads, make list
+
+    read-subject-fields-into statement-handles(branch.body)
+      subject-var
+      fields
+      extra-reads
+
+    walk extra-reads
+      take extra-field
+
+      flex already-bound, false
+
+      walk locals
+        take existing
+
+        case
+          or
+            is-equal(existing.field, extra-field)
+            is-equal(existing.local, extra-field)
+
+          save already-bound, true
+
+      case not(already-bound)
+        flex extra-local
+          make arm-local
+            bind field, extra-field
+            bind local, extra-field
+
+        locals.push(extra-local)
+
+  # the fields the arm reads; an arm that mentions the subject
+  # at all reads every field
+  flex named, names-of-body(branch.body)
+  flex arm-reassigned, reassigned(branch.body)
+
+  case is-present(subject-var)
+    flex nested-written, make list
+
+    written-nested-subject-fields-into statement-handles(branch.body)
+      subject-var
+      nested-written
+
+    walk nested-written
+      take nested-field
+
+      walk locals
+        take local
+
+        case is-equal(local.field, nested-field)
+          add-text(arm-reassigned, local.local)
+
+  # a field nobody reads is bound to `_`
+  flex pattern, ''
+
+  case is-above(fields.length, 0)
+    # a local the arm writes (`save component/props, ...`) is
+    # bound `mut` where the arm holds it by value: bound plain,
+    # the write failed rustc (E0594 cannot assign to
+    # `component.props`, term-self-host-001-1094)
+    flex arm-written, make list
+
+    case
+      and
+        not(scene.borrowed-subject)
+        not(scene.referenced)
+
+      save arm-written, arm-reassigned
+
+    flex parts, make list
+
+    walk locals
+      take local
+
+      fork
+        case
+          not
+            arm-reads
+              bind named
+              bind local, local.local
+              bind scene
+
+          parts.push('{snake(local.field)}: _')
+        miss
+          fork
+            case has-text(arm-written, local.local)
+              parts.push('{snake(local.field)}: mut {vname(local.local)}')
+            miss
+              parts.push(field-binding(local.field, local.local))
+
+    save pattern
+      braced-pattern(parts, is-below(locals.length, fields.length))
+
+  flex payload
+    payload-of
+      bind owner
+      bind label
+      bind facts
+
+  flex has-payload, false
+
+  sift payload
+    case some
+      save has-payload, true
+    case none
+      flex nothing, 0
+
+  flex has-previous, false
+  flex previous, ''
+  flex outer-narrowed-fields, st.narrowed-fields
+  flex outer-written-arm-fields, st.written-arm-fields
+
+  case is-present(subject-var)
+    case st.narrowing.has(subject-var)
+      save has-previous, true
+      save previous, st.narrowing.get(subject-var)
+
+    st.narrowing.set(subject-var, label)
+
+    flex next-nf, copy-texts(st.narrowed-fields)
+
+    walk locals
+      take local
+
+      next-nf.set('{subject-var}/{local.field}', local.local)
+
+    save st.narrowed-fields, next-nf
+    flex written-sf, make list
+
+    written-subject-fields-into statement-handles(branch.body)
+      subject-var
+      written-sf
+
+    written-nested-subject-fields-into statement-handles(branch.body)
+      subject-var
+      written-sf
+
+    case is-above(written-sf.length, 0)
+      flex next-wf, copy-texts(st.written-arm-fields)
+
+      walk written-sf
+        take wfield
+
+        next-wf.set('{subject-var}/{wfield}', '{owner}/{label}')
+
+      save st.written-arm-fields, next-wf
+
+  # under a borrowed subject each field arrives as a reference
+  flex field-types, make hash
+
+  fork
+    case facts.case-field-types.has(case-key)
+      save field-types, facts.case-field-types.get(case-key)
+    miss
+      case facts.variant-types.has(label)
+        save field-types, facts.variant-types.get(label)
+
+  flex arm-borrowed, make list
+
+  case scene.borrowed-subject
+    walk locals
+      take local
+
+      case
+        is-record-field
+          bind types, field-types
+          bind field, local.field
+          bind facts
+
+        arm-borrowed.push(local.local)
+
+  flex read, make list
+
+  case scene.borrowed-subject
+    save read, names-of-body(branch.body)
+
+  # an arm that only hands one such field back returns the copy
+  # or clone itself
+  flex lone-name, ''
+
+  case is-equal(branch.body.length, 1)
+    sift get(branch.body, 0)
+      case return
+        take value, name return-value
+
+        sift return-value
+          case some
+            take known
+            save lone-name, variable-name-of(known)
+          case none
+            flex nothing, 0
+
+      miss flex nothing, 0
+
+  flex handed, make none
+
+  case
+    and
+      scene.borrowed-subject
+      is-present(lone-name)
+      not(st.current-raising)
+      is-equal(st.guard-depth, 0)
+      is-equal(st.closure-depth, 0)
+      is-unequal(kind-of(st.current-result), 'unknown')
+      is-unequal(kind-of(st.current-result), 'dynamic')
+
+    walk locals
+      take local
+
+      case
+        and
+          is-equal(local.local, lone-name)
+          not
+            is-record-field
+              bind types, field-types
+              bind field, local.field
+              bind facts
+
+        save handed, make some, local
+
+        halt
+
+  sift handed
+    case some
+      take hand
+
+      flex hand-type, field-type-in(field-types, hand.field)
+      flex out, '{vname(hand.local)}.clone()'
+
+      fork
+        case copy-type(hand-type)
+          save out, '*{vname(hand.local)}'
+        miss
+          note-clone(hand-type, st, facts)
+
+      save st.narrowed-fields, outer-narrowed-fields
+      save st.written-arm-fields, outer-written-arm-fields
+
+      case is-present(subject-var)
+        fork
+          case has-previous
+            st.narrowing.set(subject-var, previous)
+          miss
+            st.narrowing.delete(subject-var)
+
+      flex handed-pattern, ''
+
+      case is-above(locals.length, 0)
+        flex parts, make list
+
+        walk locals
+          take local
+
+          fork
+            case is-equal(local.local, hand.local)
+              parts.push(field-binding(local.field, local.local))
+            miss
+              parts.push('{snake(local.field)}: _')
+
+        save handed-pattern
+          braced-pattern(parts, is-below(locals.length, fields.length))
+
+      flex opened
+        unbox-arm
+          bind payload
+          bind owner
+          bind field-pattern, handed-pattern
+          bind bound, true
+          bind scene
+          bind st
+          bind facts
+
+      flex lines, make list
+
+      walk opened.lines
+        take one
+
+        lines.push(one)
+
+      lines.push('{pad(add(depth, 2))}return {out};')
+      back '{pad(add(depth, 1))}{pascal(owner)}::{pascal(label)}{opened.arm} => \{\n{join-texts(lines, '\n')}\n{pad(add(depth, 1))}\}'
+
+    case none
+      flex nothing, 0
+
+  # a list the node owns is only read in the arm: read in place,
+  # never copied out
+  flex derefs, make list
+
+  fork
+    case scene.borrowed-subject
+      walk locals
+        take local
+
+        case
+          and
+            not
+              is-record-field
+                bind types, field-types
+                bind field, local.field
+                bind facts
+            not(facts.field-lists.has('{label}/{local.field}'))
+
+          flex given
+            arm-field-type field-type-in(field-types, local.field)
+              owner
+              scene.subject-type
+              facts
+
+          flex local-mut, ''
+
+          case has-text(arm-reassigned, local.local)
+            save local-mut, 'mut '
+
+          # a Copy field is copied out whenever the arm reads
+          # it, by its own name or as the subject's field
+          # (`m/value`, which the arm binds as `value`): left a
+          # reference, `add(m/value, 1)` was `&i64` (seam-0020).
+          # Any other field is cloned only when read by its own
+          # name, and is otherwise used where it lies
+          fork
+            case copy-type(given)
+              case
+                arm-reads
+                  bind named
+                  bind local, local.local
+                  bind scene
+
+                derefs.push '{pad(add(depth, 2))}let {local-mut}{vname(local.local)} = *{vname(local.local)};'
+            miss
+              case has-text(read, local.local)
+                note-clone(given, st, facts)
+                derefs.push '{pad(add(depth, 2))}let {local-mut}{vname(local.local)} = {vname(local.local)}.clone();'
+    miss
+      # under a referenced subject every field read is copied or
+      # cloned out, a recursive one through its box
+      case scene.referenced
+        walk locals
+          take local
+
+          case
+            and
+              arm-reads
+                bind named
+                bind local, local.local
+                bind scene
+              not(facts.field-lists.has('{label}/{local.field}'))
+
+            flex given, field-type-in(field-types, local.field)
+            flex local-mut, ''
+
+            case has-text(arm-reassigned, local.local)
+              save local-mut, 'mut '
+
+            fork
+              case copy-type(given)
+                derefs.push '{pad(add(depth, 2))}let {local-mut}{vname(local.local)} = *{vname(local.local)};'
+              miss
+                note-clone(given, st, facts)
+
+                fork
+                  case
+                    and
+                      facts.recursive-fields.has('{label}/{local.field}')
+                      not(has-payload)
+
+                    derefs.push '{pad(add(depth, 2))}let {local-mut}{vname(local.local)} = (**{vname(local.local)}).clone();'
+                  miss
+                    derefs.push '{pad(add(depth, 2))}let {local-mut}{vname(local.local)} = {vname(local.local)}.clone();'
+
+  # shadow outer borrowed/slice/lent/owned/map/stack tags for
+  # every local bound by this arm before applying this arm's own
+  # `arm-borrowed` records and `field-lists`
+  flex arm-local-names, like list text
+    make list
+
+  walk locals
+    take local
+
+    arm-local-names.push(local.local)
+
+  firm outer-bindings, shadow-local-bindings(arm-local-names, st)
+
+  case is-above(arm-borrowed.length, 0)
+    flex widened, copy-flags(st.borrowed-names)
+
+    walk arm-borrowed
+      take one
+
+      widened.set(one, true)
+
+    save st.borrowed-names, widened
+
+  # its local is the list itself: a reference under a borrowed
+  # or referenced subject, the `Vec` otherwise
+  flex lists, like list text
+    make list
+
+  walk locals
+    take local
+
+    case facts.field-lists.has('{label}/{local.field}')
+      lists.push(local.local)
+
+  case is-above(lists.length, 0)
+    flex lent, copy-texts(st.lent-names)
+
+    walk lists
+      take one
+
+      lent.set(one, 'read')
+
+    save st.lent-names, lent
+
+    case
+      and
+        not(scene.borrowed-subject)
+        not(scene.referenced)
+
+      flex owned-copy, copy-booleans(st.owned-names)
+
+      walk lists
+        take one
+
+        owned-copy.set(one, false)
+
+      save st.owned-names, owned-copy
+
+  # the fields the arm binds are its locals, so a closure in the
+  # arm that reads one clones it before its `move`: an async
+  # closure moved `tree` into its future out of an `Fn`
+  # (supervisor.tree child-work, term-compiler-0029)
+  flex outer-local-names, st.local-names
+  flex arm-names, copy-flags(st.local-names)
+
+  walk locals
+    take local
+
+    arm-names.set(local.local, true)
+
+  save st.local-names, arm-names
+  flex outer-cells, shadow-cells(arm-local-names, st)
+
+  flex body
+    dispatch-emit-block(dispatch, branch.body, add(depth, 2), st, facts)
+
+  save st.cell-vars, outer-cells
+  save st.local-names, outer-local-names
+
+  restore-local-bindings(outer-bindings, st)
+
+  save st.narrowed-fields, outer-narrowed-fields
+  save st.written-arm-fields, outer-written-arm-fields
+
+  case is-present(subject-var)
+    fork
+      case has-previous
+        st.narrowing.set(subject-var, previous)
+      miss
+        st.narrowing.delete(subject-var)
+
+  # a recursive field arrives boxed, and the arm sees the plain
+  # value: moved out when unique, cloned when shared
+  flex unwraps, make list
+
+  walk locals
+    take local
+
+    case
+      and
+        not(has-payload)
+        not(scene.borrowed-subject)
+        not(scene.referenced)
+        arm-reads
+          bind named
+          bind local, local.local
+          bind scene
+        facts.recursive-fields.has('{label}/{local.field}')
+
+      flex name, vname(local.local)
+      flex unwrap-mut, ''
+
+      case has-text(arm-reassigned, local.local)
+        save unwrap-mut, 'mut '
+
+      fork
+        case is-reusable(owner, facts)
+          add-text(st.reuse-opened, owner)
+          unwraps.push '{pad(add(depth, 2))}let {unwrap-mut}{name} = term_open_{snake(owner)}({name});'
+        miss
+          fork
+            case facts.boxed-forms.has(owner)
+              unwraps.push('{pad(add(depth, 2))}let {unwrap-mut}{name} = *{name};')
+            miss
+              unwraps.push '{pad(add(depth, 2))}let {unwrap-mut}{name} = std::rc::Rc::unwrap_or_clone({name});'
+
+  # an arm that only answers the field it unwrapped answers the
+  # unwrapping itself (clippy: let_and_return)
+  flex answered, ''
+
+  case is-equal(add(unwraps.length, derefs.length), 1)
+    flex single, ''
+
+    fork
+      case is-equal(unwraps.length, 1)
+        save single, get(unwraps, 0)
+      miss
+        save single, get(derefs, 0)
+
+    sift let-line-of(single)
+      case some
+        take only
+
+        case is-equal(js-trim(body), 'return {only.name};')
+          save answered, '{pad(add(depth, 2))}return {only.value};'
+
+      case none
+        flex nothing, 0
+
+  flex any-read, false
+
+  walk locals
+    take local
+
+    case
+      arm-reads
+        bind named
+        bind local, local.local
+        bind scene
+
+      save any-read, true
+
+  flex opened
+    unbox-arm
+      bind payload
+      bind owner
+      bind field-pattern, pattern
+      bind bound, any-read
+      bind scene
+      bind st
+      bind facts
+
+  flex lines, make list
+
+  walk opened.lines
+    take one
+
+    lines.push(one)
+
+  fork
+    case is-present(answered)
+      lines.push(answered)
+    miss
+      walk unwraps
+        take one
+
+        lines.push(one)
+
+      walk derefs
+        take one
+
+        lines.push(one)
+
+      lines.push(body)
+
+  flex text, join-texts(lines, '\n')
+
+  # the arms of a match nested in tail position answer their
+  # values (clippy: needless_return)
+  case
+    is-in-statements
+      bind nodes, st.tail-matches
+      bind node, scene.node
+      bind facts
+
+    save text, tail-arm(text, depth)
+
+  back '{pad(add(depth, 1))}{pascal(owner)}::{pascal(label)}{opened.arm} => \{\n{text}\n{pad(add(depth, 1))}\}'
+
+# whether anything here writes a field of the variable itself
+# (`save x/f, ...`), closures and nested blocks included
+task writes-field-of, mark private
+  take roots, like list node-handle
+  take subject-name, like text
+  like boolean
+
+  walk roots
+    take handle
+
+    sift handle
+      case statement-handle
+        take written-node
+
+        sift written-node
+          case assign
+            take target, name written-target
+
+            sift written-target
+              case member
+                take target, name member-target
+                take name, name member-name
+
+                case is-equal(plain-member-root(written-target), subject-name)
+                  back true
+
+              miss flex nothing, 0
+
+          miss flex nothing, 0
+
+      miss flex nothing, 0
+
+    case
+      writes-field-of(node-children(handle, type-and-span()), subject-name)
+      back true
+
+  back false
+
+task emit-match
+  take dispatch, like emit-dispatch
+  take node, like statement
+  take depth, like number
+  take st, like rust-state
+  take facts, like rust-facts
+  like text
+
+  sift node
+    case match
+      take subject, name match-subject
+      take cases, name match-cases
+      take otherwise, name match-otherwise
+      take span, name match-span
+      take exception-arms, name match-exception-arms
+      take closed, name match-closed
+      take type-arms, name match-type-arms
+
+      # zero-cost proof erasure: subsingleton / empty-Prop
+      # elimination on an erased subject
+      case
+        is-erased-maybe-type expression-type(match-subject)
+          facts.inspect-forms
+          st.erased-vars
+
+        case is-equal(match-cases.length, 0)
+          sift match-otherwise
+            case some
+              take known
+
+              back
+                dispatch-emit-block
+                  bind dispatch
+                  bind body, known
+                  bind depth
+                  bind st
+                  bind facts
+
+            case none
+              back 'unreachable!()'
+
+        case is-equal(match-cases.length, 1)
+          flex only-arm, get(match-cases, 0)
+
+          back
+            dispatch-emit-block
+              bind dispatch
+              bind body, only-arm.body
+              bind depth
+              bind st
+              bind facts
+
+        back 'unreachable!()'
+
+      case match-type-arms
+        back
+          emit-type-arms dispatch
+            match-subject
+            match-cases
+            match-otherwise
+            depth
+            st
+            facts
+
+      case is-above(match-exception-arms.length, 0)
+        flex exception-arms, make list
+
+        walk match-exception-arms
+          take one
+
+          exception-arms.push(one)
+
+        back
+          emit-exception-arms dispatch
+            match-subject
+            match-cases
+            match-otherwise
+            exception-arms
+            depth
+            st
+            facts
+
+      # a fork case over a text subject: the labels are string
+      # values, matched over `&str` with a wildcard
+      flex scalar-kind, kind-of(walked-type(match-subject))
+
+      case is-equal(scalar-kind, 'string')
+        flex arms, make list
+
+        walk match-cases
+          take branch
+
+          arms.push '{pad(add(depth, 1))}{json-text(branch.label)} => \{\n{dispatch-emit-block(dispatch, branch.body, add(depth, 2), st, facts)}\n{pad(add(depth, 1))}\}'
+
+        flex rest, ''
+
+        sift match-otherwise
+          case some
+            take known
+
+            save rest
+              '\n{dispatch-emit-block(dispatch, known, add(depth, 2), st, facts)}\n{pad(add(depth, 1))}'
+
+          case none
+            flex nothing, 0
+
+        arms.push('{pad(add(depth, 1))}_ => \{{rest}\}')
+        back 'match {str-slice-of(dispatch, match-subject, st, facts)} \{\n{join-texts(arms, '\n')}\n{pad(depth)}\}'
+
+      # a fork case over a number subject: the labels are
+      # integer literals with a wildcard
+      case is-equal(scalar-kind, 'number')
+        flex arms, make list
+
+        walk match-cases
+          take branch
+
+          arms.push '{pad(add(depth, 1))}{branch.label} => \{\n{dispatch-emit-block(dispatch, branch.body, add(depth, 2), st, facts)}\n{pad(add(depth, 1))}\}'
+
+        flex rest, ''
+
+        sift match-otherwise
+          case some
+            take known
+
+            save rest
+              '\n{dispatch-emit-block(dispatch, known, add(depth, 2), st, facts)}\n{pad(add(depth, 1))}'
+
+          case none
+            flex nothing, 0
+
+        arms.push('{pad(add(depth, 1))}_ => \{{rest}\}')
+        back 'match {dispatch-emit-expr(dispatch, match-subject, st, facts)} \{\n{join-texts(arms, '\n')}\n{pad(depth)}\}'
+
+      # a match whose labels are only true and false is a match
+      # over a native bool
+      case boolean-labels(match-cases)
+        flex arms, make list
+
+        walk match-cases
+          take branch
+
+          arms.push '{pad(add(depth, 1))}{branch.label} => \{\n{dispatch-emit-block(dispatch, branch.body, add(depth, 2), st, facts)}\n{pad(add(depth, 1))}\}'
+
+        sift match-otherwise
+          case some
+            take known
+            arms.push '{pad(add(depth, 1))}_ => \{\n{dispatch-emit-block(dispatch, known, add(depth, 2), st, facts)}\n{pad(add(depth, 1))}\}'
+          case none
+            case is-below(match-cases.length, 2)
+              arms.push('{pad(add(depth, 1))}_ => \{\}')
+
+        back 'match {dispatch-emit-expr(dispatch, match-subject, st, facts)} \{\n{join-texts(arms, '\n')}\n{pad(depth)}\}'
+
+      # a clone of the subject is matched, unless this match is
+      # its last read: then it is matched by value
+      flex subject-var, variable-name-of(match-subject)
+      flex has-var, is-present(subject-var)
+
+      # an arm that writes a field of the subject writes the
+      # subject itself, so the match holds a clone and neither
+      # moves nor borrows it (decision 115 section 3)
+      flex arm-writes, false
+
+      case has-var
+        walk match-cases
+          take written-case
+
+          case writes-field-of(statement-handles(written-case.body), subject-var)
+            save arm-writes, true
+
+      flex moved, false
+
+      case and(has-var, not(arm-writes))
+        fork
+          case
+            and
+              st.move-args.has(subject-var)
+              not(st.cell-vars.has(subject-var))
+
+            save moved, true
+          miss
+            fork
+              case
+                last-move
+                  bind value, match-subject
+                  bind st
+                  bind facts
+
+                save moved, true
+              miss
+                save moved, is-some-slot(facts.slot-read-of(match-subject))
+
+      # a borrowed record is matched as it is
+      flex borrowed-subject
+        and
+          has-var
+          st.borrowed-names.has(subject-var)
+          not(arm-writes)
+
+      # a local read again after the match is matched by
+      # reference: each arm copies or clones out only what it
+      # reads
+      flex referenced, false
+
+      case
+        and
+          not(moved)
+          not(borrowed-subject)
+          has-var
+          not(st.cell-vars.has(subject-var))
+          not(arm-writes)
+
+        case
+          and
+            is-equal(kind-of-node(match-subject), 'named')
+            not(is-shared(expression-type(match-subject), facts))
+
+          save referenced
+            not
+              assigns-name(statement-handles(otherwise-body(match-otherwise)), subject-var)
+
+      flex subject, ''
+
+      fork
+        case or(moved, borrowed-subject)
+          save subject
+            dispatch-emit-expr
+              bind dispatch
+              bind node, match-subject
+              bind st
+              bind facts
+        miss
+          fork
+            case referenced
+              save subject
+                '&{dispatch-emit-expr(dispatch, match-subject, st, facts)}'
+            miss
+              save subject
+                '{dispatch-emit-expr(dispatch, match-subject, st, facts)}.clone()'
+
+      # a subject matched by clone copies the whole value
+      case
+        and
+          not(moved)
+          not(borrowed-subject)
+          not(referenced)
+
+        note-clone(expression-type(match-subject), st, facts)
+
+      # the subject's type is read through an await
+      # (walked-type): a sift straight over an async task's
+      # `maybe` answer read no type, so its `none` arm took the
+      # case of whichever form last named one (`Primitive::None`
+      # where `Maybe<BuiltRun>` is matched, E0308,
+      # boot-running's rebuild, term-self-host-001-2150)
+      flex scene
+        make arm-scene
+          bind node
+          bind subject-var
+          bind subject-type, walked-type(match-subject)
+          bind borrowed-subject
+          bind referenced
+          bind depth
+
+      flex arms, make list
+
+      walk match-cases
+        take branch
+
+        arms.push
+          emit-case-arm
+            bind dispatch
+            bind branch
+            bind scene
+            bind st
+            bind facts
+
+      sift match-otherwise
+        case some
+          take known
+          arms.push '{pad(add(depth, 1))}_ => \{\n{dispatch-emit-block(dispatch, known, add(depth, 2), st, facts)}\n{pad(add(depth, 1))}\}'
+        case none
+          flex nothing, 0
+
+      # A SUBJECT HOLDING A BORROW is bound first (item 0060). A
+      # temporary in a block's tail expression lives past the
+      # block's locals in Rust, so
+      # `match values.borrow()[0].clone() { .. }` as an arm's
+      # last statement, where `values` is that arm's field,
+      # failed E0597. A `let` drops the borrow at its `;`. Only
+      # a subject that is no plain variable can hold one, and a
+      # borrowed or referenced subject is a variable
+      case and(not(has-var), borrows(subject))
+        back 'let __subject = {subject};\n{pad(depth)}match __subject \{\n{join-texts(arms, '\n')}\n{pad(depth)}\}'
+
+      back 'match {subject} \{\n{join-texts(arms, '\n')}\n{pad(depth)}\}'
+
+    miss back ''

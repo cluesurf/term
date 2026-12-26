@@ -1,0 +1,2945 @@
+# Rust closure and top-level function emission, generic bounds,
+# and tail-return lowering.
+
+load @fate/base/list
+  find list
+  find get
+
+load @fate/base/maybe
+  find maybe
+
+load @fate/compiler/compile/lace/emit
+  find emit-lace-rust
+  find with-lace-merged-signature
+
+load @fate/base/text
+  find substring
+  find starts-with
+  find ends-with
+  find index-of
+  find last-index-of
+  find split
+
+load @fate/base/text/unicode
+  find to-runes
+  find from-runes
+
+load @fate/compiler/parser/diagnostic
+  find span
+
+load @fate/compiler/compile/node
+  find type
+  find expression
+  find statement
+  find expression-type
+  find function-param
+  find unknown-type
+
+load @fate/compiler/compile/node/children
+  find node-handle
+  find node-children
+
+load ./names
+  find rust-type-of
+  find snake
+  find vname
+  find pascal
+  find cursor-name
+  find borrows-at-tail
+  find json-text
+  find collect-vars
+  find mutated-captures
+  find used-names
+  find move-on-last-use
+  find collect-array-bounds
+  find array-bounds
+
+load ./tables
+  find impl-fn-type
+
+load ./forms
+  find is-erased-maybe-type
+  find is-erased-fn-param
+  find erased-vars-of-fn
+  find is-erased-function
+
+load ./unbox
+  find analyze-unboxed-collections
+
+load @fate/compiler/compile/backend/shapes
+  find reassigned
+  find has-valued-return
+  find type-raises
+
+load @fate/compiler/compile/backend/names
+  find let-names
+
+load @fate/compiler/base/collection-helpers
+  find has-text
+  find has-number
+  find add-text
+  find join-texts
+
+load @fate/compiler/compile/emit-helpers
+  find type-and-span
+
+load ./emit-support
+  find rust-control-block-forms
+  find rust-facts
+  find rust-state
+  find append-float-guard-if-needed
+  find pad
+  find flag-set
+  find copy-flags
+  find copy-type-table
+  find kind-of
+  find statement-form
+  find has-word
+  find borrows
+  find spell
+  find spell-type
+  find spell-element
+  find var-type-bag
+  find statement-handles
+  find is-dynamic-kind
+  find shadow-cells
+  find js-trim
+  find terminator-code
+  find last-statement
+  find unboxed
+  find rust-key-marks
+  find rust-sees-divergence
+  find tail-close
+  find text-line
+  find task-tail
+  find emit-dispatch
+  find dispatch-emit-statement
+  find dispatch-emit-block
+
+load ./emit-places
+  find note-clone
+  find clone-collection-elements
+  find owned
+  find collect-local-raising-slots
+
+# collect checked AST types of variable reads matching `wanted`
+# inside a closure body so captured variables mark only the
+# specific forms they hold instead of tripping the global
+# `clone-generic` cliff
+task collect-var-types-expr, mark private
+  take node, like expression
+  take wanted, like hash text, boolean
+  take out, like var-type-bag
+
+  sift node
+    case variable
+      take name, name vn
+
+      case and(wanted.has(vn), not(out.types.has(vn)))
+        sift expression-type(node)
+          case some
+            take known
+            out.types.set(vn, known)
+          case none
+            flex nothing, 0
+
+    case binary
+      take op
+      take left
+      take right
+
+      collect-var-types-expr
+        bind node, left
+        bind wanted
+        bind out
+
+      collect-var-types-expr
+        bind node, right
+        bind wanted
+        bind out
+
+    case unary
+      take op
+      take operand
+
+      collect-var-types-expr
+        bind node, operand
+        bind wanted
+        bind out
+
+    case template
+      take parts
+
+      walk parts
+        take part
+
+        sift part
+          case value
+            take part-expr
+
+            collect-var-types-expr
+              bind node, part-expr
+              bind wanted
+              bind out
+
+          case chunk
+            flex nothing, 0
+
+    case array
+      take items
+
+      walk items
+        take item
+
+        collect-var-types-expr
+          bind node, item
+          bind wanted
+          bind out
+
+    case map
+      take entries
+
+      walk entries
+        take entry
+
+        collect-var-types-expr
+          bind node, entry.key
+          bind wanted
+          bind out
+
+        collect-var-types-expr
+          bind node, entry.value
+          bind wanted
+          bind out
+
+    case record
+      take name, name rec-name
+      take fields, name rec-fields
+      take span, name rec-span
+      take type, name rec-type
+      take positional, name rec-positional
+
+      walk rec-fields
+        take field
+
+        collect-var-types-expr
+          bind node, field.value
+          bind wanted
+          bind out
+
+      walk rec-positional
+        take pos
+
+        collect-var-types-expr
+          bind node, pos
+          bind wanted
+          bind out
+
+    case member
+      take target, name mem-target
+      take name, name mem-name
+      take index, name mem-index
+
+      collect-var-types-expr
+        bind node, mem-target
+        bind wanted
+        bind out
+
+      sift mem-index
+        case some
+          take idx
+
+          collect-var-types-expr
+            bind node, idx
+            bind wanted
+            bind out
+
+        case none
+          flex nothing, 0
+
+    case await
+      take expr, name awaited
+
+      collect-var-types-expr
+        bind node, awaited
+        bind wanted
+        bind out
+
+    case call
+      take callee, name call-callee
+      take args, name call-args
+
+      collect-var-types-expr
+        bind node, call-callee
+        bind wanted
+        bind out
+
+      walk call-args
+        take arg
+
+        collect-var-types-expr
+          bind node, arg
+          bind wanted
+          bind out
+
+    case closure
+      take params, name cl-params
+      take body, name cl-body
+
+      collect-var-types-body
+        bind body, cl-body
+        bind wanted
+        bind out
+
+    case conditional
+      take branches
+      take otherwise
+
+      walk branches
+        take br
+
+        collect-var-types-expr
+          bind node, br.cond
+          bind wanted
+          bind out
+
+        collect-var-types-expr
+          bind node, br.value
+          bind wanted
+          bind out
+
+      sift otherwise
+        case some
+          take other
+
+          collect-var-types-expr
+            bind node, other
+            bind wanted
+            bind out
+
+        case none
+          flex nothing, 0
+
+    miss flex nothing, 0
+
+task collect-var-types-body, mark private
+  take body, like list statement
+  take wanted, like hash text, boolean
+  take out, like var-type-bag
+
+  walk body
+    take stmt
+
+    sift stmt
+      case let
+        take name, name let-name
+        take init, name let-init
+
+        collect-var-types-expr
+          bind node, let-init
+          bind wanted
+          bind out
+
+      case assign
+        take target
+        take op
+        take value
+
+        collect-var-types-expr
+          bind node, target
+          bind wanted
+          bind out
+
+        collect-var-types-expr
+          bind node, value
+          bind wanted
+          bind out
+
+      case expression
+        take expr
+
+        collect-var-types-expr
+          bind node, expr
+          bind wanted
+          bind out
+
+      case return
+        take value, name ret-val
+
+        sift ret-val
+          case some
+            take v
+
+            collect-var-types-expr
+              bind node, v
+              bind wanted
+              bind out
+
+          case none
+            flex nothing, 0
+
+      case throw
+        take value, name thrown
+
+        collect-var-types-expr
+          bind node, thrown
+          bind wanted
+          bind out
+
+      case if
+        take branches
+        take otherwise
+
+        walk branches
+          take br
+
+          collect-var-types-expr
+            bind node, br.cond
+            bind wanted
+            bind out
+
+          collect-var-types-body
+            bind body, br.body
+            bind wanted
+            bind out
+
+        sift otherwise
+          case some
+            take b
+
+            collect-var-types-body
+              bind body, b
+              bind wanted
+              bind out
+
+          case none
+            flex nothing, 0
+
+      case while
+        take cond
+        take body, name wbody
+
+        collect-var-types-expr
+          bind node, cond
+          bind wanted
+          bind out
+
+        collect-var-types-body
+          bind body, wbody
+          bind wanted
+          bind out
+
+      case for-each
+        take item
+        take index
+        take iterable
+        take body, name fbody
+
+        collect-var-types-expr
+          bind node, iterable
+          bind wanted
+          bind out
+
+        collect-var-types-body
+          bind body, fbody
+          bind wanted
+          bind out
+
+      case match
+        take subject
+        take cases
+        take otherwise
+
+        collect-var-types-expr
+          bind node, subject
+          bind wanted
+          bind out
+
+        walk cases
+          take c
+
+          collect-var-types-body
+            bind body, c.body
+            bind wanted
+            bind out
+
+        sift otherwise
+          case some
+            take b
+
+            collect-var-types-body
+              bind body, b
+              bind wanted
+              bind out
+
+          case none
+            flex nothing, 0
+
+      case guard
+        take body, name guard-body
+        take catches, name guard-catches
+        take finally, name guard-finally
+
+        collect-var-types-body
+          bind body, guard-body
+          bind wanted
+          bind out
+
+        walk guard-catches
+          take clause
+
+          collect-var-types-body
+            bind body, clause.body
+            bind wanted
+            bind out
+
+        sift guard-finally
+          case some
+            take finally-body
+
+            collect-var-types-body
+              bind body, finally-body
+              bind wanted
+              bind out
+
+          case none
+            flex nothing, 0
+
+      miss flex nothing, 0
+
+# every name a task's body binds for itself, at any depth and
+# inside its closures: a `let`, a walk's item and index, a
+# closure's parameters, the names an arm's `link` lines give, a
+# caught value's name. The set check/effects.ts `boundNames`
+# drops from the raise sets, so a call through a walk local
+# named like a raising task (`take site, name run` / `call
+# run`) is never written `run()?` here while the raise sets call it
+# infallible (seam-0026)
+task bound-names-into, mark private
+  take handle, like node-handle
+  take found, like hash text, boolean
+
+  sift handle
+    case statement-handle
+      take held
+
+      sift held
+        case let
+          take name, name let-name
+          found.set(let-name, true)
+
+        case for-each
+          take item, name for-each-item
+          take index, name for-each-index
+
+          found.set(for-each-item, true)
+
+          case is-present(for-each-index)
+            found.set(for-each-index, true)
+
+        case match
+          take subject, name match-subject
+          take cases, name match-cases
+
+          walk match-cases
+            take arm
+
+            walk arm.binds
+              take given
+
+              found.set(given, true)
+
+        case guard
+          take body, name guard-body
+          take catches, name guard-catches
+
+          walk guard-catches
+            take clause
+
+            found.set(clause.name, true)
+
+        miss flex nothing, 0
+
+    case expression-handle
+      take held
+
+      sift held
+        case closure
+          take params, name closure-params
+
+          walk closure-params
+            take param
+
+            found.set(param.name, true)
+
+        miss flex nothing, 0
+
+    miss flex nothing, 0
+
+  walk node-children(handle, type-and-span())
+    take child
+
+    bound-names-into(child, found)
+
+# a `move` closure boxed as `Rc<dyn Fn>`: its reassigned
+# parameters shadowed by `let mut`, its own result and raise
+# state, every captured local and cell cloned before the `move`,
+# an async body a pinned future the names the `link` lines of a
+# body's match arms give, nested blocks included, closures not
+# (item term-self-host-001-1086)
+task arm-binds-into, mark private
+  take block, like list statement
+  take found, like list text
+
+  walk block
+    take one
+
+    sift one
+      case if
+        take branches, name if-branches
+        take otherwise, name if-otherwise
+
+        walk if-branches
+          take branch
+
+          arm-binds-into(branch.body, found)
+
+        sift if-otherwise
+          case some
+            take if-else
+            arm-binds-into(if-else, found)
+          case none
+            flex nothing, 0
+
+      case while
+        take cond, name while-cond
+        take body, name while-body
+        arm-binds-into(while-body, found)
+
+      case for-each
+        take item, name walk-item
+        take index, name walk-index
+        take iterable, name walk-iterable
+        take body, name walk-body
+        arm-binds-into(walk-body, found)
+
+      case match
+        take subject, name match-subject
+        take cases, name match-cases
+        take otherwise, name match-otherwise
+
+        walk match-cases
+          take arm
+
+          walk arm.binds
+            take given
+
+            add-text(found, given)
+
+          arm-binds-into(arm.body, found)
+
+        sift match-otherwise
+          case some
+            take match-else
+            arm-binds-into(match-else, found)
+          case none
+            flex nothing, 0
+
+      case guard
+        take body, name guard-body
+        take catches, name guard-catches
+        take finally, name guard-finally
+
+        arm-binds-into(guard-body, found)
+
+        walk guard-catches
+          take clause
+
+          arm-binds-into(clause.body, found)
+
+        sift guard-finally
+          case some
+            take finally-body
+            arm-binds-into(finally-body, found)
+          case none
+            flex nothing, 0
+
+      miss flex nothing, 0
+
+task emit-closure
+  take dispatch, like emit-dispatch
+  take node, like expression
+  take st, like rust-state
+  take facts, like rust-facts
+  like text
+
+  sift node
+    case closure
+      take params, name closure-params
+      take body, name closure-body
+      take result, name closure-result
+      take async, name closure-async
+      take span, name closure-span
+      take type, name closure-type
+
+      # a closure with no task slot to take its type from (saved
+      # in a let, or boxed at a `dynamic` place) spells each
+      # parameter its source declares, as the slot it meets
+      # later spells it, else rustc cannot type it (E0282, or
+      # `str` off a `has` read, E0277; term-self-host-001-1109).
+      # One holding a generic letter stays bare
+      flex slot-typed
+        and
+          is-equal(kind-of(st.value-slot), 'function')
+          not(st.let-closure)
+
+      flex outer-let-closure, st.let-closure
+      save st.let-closure, false
+      flex names, make list
+      flex param-names, make hash
+
+      walk closure-params
+        take param
+
+        case
+          is-erased-maybe-type
+            bind given, param.type
+            bind inspect-forms, facts.inspect-forms
+            bind erased-vars, st.erased-vars
+
+          turn next
+
+        flex written, vname(param.name)
+        flex letters, collect-vars(param.type)
+
+        case
+          and
+            not(slot-typed)
+            is-unequal(kind-of(param.type), '')
+            is-equal(letters.length, 0)
+
+          firm typed-param, '{written}: {spell(param.type, facts)}'
+          save written, typed-param
+
+        names.push(written)
+        param-names.set(param.name, true)
+
+      flex params, join-texts(names, ', ')
+      flex mutated, flag-set(reassigned(closure-body))
+      flex previous-assigned, st.assigned-vars
+      save st.assigned-vars, mutated
+      flex shadows, make list
+
+      walk closure-params
+        take param
+
+        case
+          is-erased-maybe-type
+            bind given, param.type
+            bind inspect-forms, facts.inspect-forms
+            bind erased-vars, st.erased-vars
+
+          turn next
+
+        case
+          and
+            mutated.has(param.name)
+            not(st.cell-vars.has(param.name))
+
+          shadows.push('let mut {vname(param.name)} = {vname(param.name)};')
+
+      # a closure parameter or local/arm binding SHADOWS a
+      # same-named outer cell handle so it is emitted unboxed
+      # and never cloned before the closure (`E0425`)
+      flex own-names, make list
+
+      walk let-names(closure-body)
+        take name
+
+        add-text(own-names, name)
+
+      arm-binds-into(closure-body, own-names)
+
+      flex shadowed-cells, make list
+
+      walk closure-params
+        take param
+
+        shadowed-cells.push(param.name)
+
+      walk own-names
+        take name
+
+        shadowed-cells.push(name)
+
+      flex previous-cells, shadow-cells(shadowed-cells, st)
+      flex previous-static-strs, st.static-str-locals
+      flex closure-static-strs, copy-flags(st.static-str-locals)
+
+      walk shadowed-cells
+        take name
+
+        closure-static-strs.delete(name)
+
+      save st.static-str-locals, closure-static-strs
+      flex outer-move-args, st.move-args
+      save st.move-args, make hash
+      flex previous-async, st.current-async
+      save st.current-async, closure-async
+      flex outer-raising, st.current-raising
+      flex outer-guard-depth, st.guard-depth
+      flex outer-guard-label, st.guard-label
+      flex outer-typed-caught-carriers, st.typed-caught-carriers
+      flex outer-result, st.current-result
+      flex outer-local-raising-slots, st.local-raising-slots
+      flex outer-non-raising-closures, st.non-raising-closures
+      flex outer-raising-slots, st.raising-slots
+      flex outer-active-loops, st.active-loops
+
+      save st.local-raising-slots
+        collect-local-raising-slots(closure-body, facts)
+
+      save st.non-raising-closures, copy-flags(outer-non-raising-closures)
+      save st.raising-slots, copy-flags(outer-raising-slots)
+      save st.active-loops, make list
+
+      # a closure into a slot that answers `Result` carries its
+      # raise out as a raising task does (decision 089 rule 5).
+      # Any other keeps today's shape: a raise in it unwinds to
+      # the job, or ends the program
+      flex closure-raising, type-raises(st.value-slot)
+      flex raising-slot-result, make none
+      flex slot-param-list, make list
+
+      sift st.value-slot
+        case some
+          take slot-known
+
+          sift slot-known
+            case function
+              take params, name slot-params
+              take result, name slot-result
+
+              save raising-slot-result, make some, slot-result
+              save slot-param-list, slot-params
+
+            miss flex nothing, 0
+
+        case none
+          flex nothing, 0
+
+      save st.value-slot, make none
+      save st.current-raising, closure-raising
+      save st.guard-depth, 0
+      save st.guard-label, ''
+      save st.typed-caught-carriers, make hash
+
+      # a guard around the closure is no guard inside it
+      flex outer-guard-active, st.guard-active
+      save st.guard-active, false
+
+      # the result: its own, else the call site's hint where its
+      # own was left unknown
+      flex inferred, make none
+      flex inferred-param-list, make list
+
+      sift closure-type
+        case some
+          take known
+
+          sift known
+            case function
+              take params, name fn-params
+              take result, name fn-result
+
+              save inferred, make some, fn-result
+              save inferred-param-list, fn-params
+
+            miss flex nothing, 0
+
+        case none
+          flex nothing, 0
+
+      flex hinted, st.closure-hint
+      save st.closure-hint, make none
+      flex hint-letters, st.closure-hint-letters
+      save st.closure-hint-letters, make list
+      flex chosen, inferred
+      flex from-hint, false
+
+      case
+        and
+          or
+            is-equal(kind-of(inferred), '')
+            is-equal(kind-of(inferred), 'unknown')
+          is-unequal(kind-of(hinted), '')
+          is-unequal(kind-of(hinted), 'unknown')
+
+        save chosen, hinted
+        save from-hint, true
+
+      sift closure-result
+        case some
+          save chosen, closure-result
+          save from-hint, false
+        case none
+          flex nothing, 0
+
+      # into a slot that answers `Result` and nothing else, the
+      # slot says what the answer is (its other answers may be
+      # the callee's generic letters)
+      case
+        and
+          closure-raising
+          is-equal(kind-of(raising-slot-result), 'unit')
+
+        save chosen, raising-slot-result
+        save from-hint, false
+
+      save st.current-result, chosen
+      save st.closure-depth, add(st.closure-depth, 1)
+      flex outer-locals, copy-flags(st.local-names)
+
+      # the closure's own lets are locals of its body: a task
+      # value saved in one and handed to a slot whose raising
+      # differs gets the slot's adapter, as a task's own local
+      # does (E0271, term-self-host-001-1110)
+      flex previous-locals, st.local-names
+      flex body-locals, copy-flags(st.local-names)
+
+      walk let-names(closure-body)
+        take name
+
+        body-locals.set(name, true)
+
+      # and its parameters, as a task's are: a closure made
+      # inside it (a ticked job's `spawn`) captures one and
+      # clones it before its `move`. Left out, the inner closure
+      # took `asked` uncloned and its async block moved
+      # `asked.path` out of an `Fn` closure (E0507, a server
+      # handler ticking `<landed {asked/path}>`,
+      # term-self-host-001-2178)
+      flex previous-slot-params, st.slot-param-types
+      flex body-slot-params, copy-type-table(st.slot-param-types)
+
+      walk let-names(closure-body)
+        take name
+
+        body-slot-params.delete(name)
+
+      walk closure-params
+        take param
+        take param-index
+
+        body-locals.set(param.name, true)
+        body-slot-params.delete(param.name)
+
+        flex picked, make none
+        flex param-kind, kind-of(param.type)
+
+        fork
+          case
+            and
+              is-present(param-kind)
+              not(is-dynamic-kind(param-kind))
+
+            save picked, param.type
+          miss
+            case is-below(param-index, slot-param-list.length)
+              flex raw-slot, get(slot-param-list, param-index)
+              flex candidate, make some, raw-slot
+              flex candidate-kind, kind-of(candidate)
+
+              case
+                and
+                  is-present(candidate-kind)
+                  not(is-dynamic-kind(candidate-kind))
+
+                save picked, candidate
+
+            case is-equal(kind-of(picked), '')
+              case is-below(param-index, inferred-param-list.length)
+                flex raw-inferred, get(inferred-param-list, param-index)
+                flex candidate, make some, raw-inferred
+                flex candidate-kind, kind-of(candidate)
+
+                case
+                  and
+                    is-present(candidate-kind)
+                    not(is-dynamic-kind(candidate-kind))
+
+                  save picked, candidate
+
+        sift picked
+          case some
+            take known-param
+            body-slot-params.set(param.name, known-param)
+          case none
+            flex nothing, 0
+
+      save st.slot-param-types, body-slot-params
+      save st.local-names, body-locals
+      flex lines, make list
+
+      walk shadows
+        take one
+
+        lines.push(one)
+
+      walk closure-body
+        take one
+
+        flex line
+          dispatch-emit-statement
+            bind dispatch
+            bind node, one
+            bind depth, 0
+            bind st
+            bind facts
+
+        case is-present(line)
+          lines.push(line)
+
+      # a raising closure falling off its end still answers
+      # `Ok`. One declared `dynamic` or `unknown` answers the
+      # boxed unit there, as a bare `send back` does in
+      # emit-return, whether async (whose future spells that
+      # answer, E0271, term-self-host-001-1111) or sync (whose
+      # value boxed into `dynamic` coerces to
+      # `Rc<dyn Fn(...) -> Rc<dyn Any>>`)
+      flex closure-last, ''
+
+      sift last-statement(closure-body)
+        case some
+          take known-last
+          save closure-last, statement-form(known-last)
+        case none
+          flex nothing, 0
+
+      flex falls-off
+        not
+          or
+            is-equal(closure-last, 'return')
+            is-equal(closure-last, 'throw')
+
+      flex fall-kind, kind-of(st.current-result)
+      flex fall-value, '()'
+
+      case
+        or
+          is-equal(fall-kind, 'dynamic')
+          is-equal(fall-kind, 'unknown')
+
+        save fall-value
+          '(std::rc::Rc::new(()) as std::rc::Rc<dyn std::any::Any>)'
+
+      fork
+        case and(closure-raising, falls-off)
+          fork
+            case
+              or
+                is-absent(fall-kind)
+                is-equal(fall-kind, 'unit')
+                is-equal(fall-kind, 'dynamic')
+                is-equal(fall-kind, 'unknown')
+
+              lines.push('std::result::Result::Ok({fall-value})')
+            miss
+              case
+                and
+                  rust-control-block-forms.has(closure-last)
+                  not(rust-sees-divergence(last-statement(closure-body)))
+
+                lines.push('unreachable!()')
+        miss
+          flex declared-fall-kind, kind-of(closure-result)
+
+          flex sync-dynamic-fall
+            or
+              is-equal(declared-fall-kind, 'dynamic')
+              is-equal(declared-fall-kind, 'unknown')
+
+          fork
+            case
+              and
+                falls-off
+                is-unequal(fall-value, '()')
+                or closure-async, sync-dynamic-fall
+
+              lines.push(fall-value)
+            miss
+              # a valued sync or async closure ending in a guard
+              # marks the fall-through unreachable, as a valued
+              # task does: the guard's match answers `()` where
+              # every path returned (E0308)
+              case
+                and
+                  is-equal(closure-last, 'guard')
+                  is-present(fall-kind)
+                  is-unequal(fall-kind, 'unit')
+                  not(rust-sees-divergence(last-statement(closure-body)))
+
+                lines.push('unreachable!()')
+
+      save st.local-names, previous-locals
+      save st.slot-param-types, previous-slot-params
+      save st.static-str-locals, previous-static-strs
+      flex body, join-texts(lines, ' ')
+      flex closure-output, st.current-result
+      save st.closure-depth, subtract(st.closure-depth, 1)
+      save st.current-raising, outer-raising
+      save st.guard-depth, outer-guard-depth
+      save st.guard-label, outer-guard-label
+      save st.typed-caught-carriers, outer-typed-caught-carriers
+      save st.guard-active, outer-guard-active
+      save st.current-result, outer-result
+      save st.local-raising-slots, outer-local-raising-slots
+      save st.non-raising-closures, outer-non-raising-closures
+      save st.raising-slots, outer-raising-slots
+      save st.active-loops, outer-active-loops
+      save st.let-closure, outer-let-closure
+      save st.current-async, previous-async
+      save st.move-args, outer-move-args
+
+      # each captured cell handle and local is cloned BEFORE the
+      # `move`, only where the rendered body names it. A name
+      # the closure declares itself is its own, never captured:
+      # the outer locals are every name the task declares
+      # anywhere, so one the task declares only after the
+      # closure was cloned before it existed (`let found =
+      # found.clone()`, E0425, item term-self-host-001-1057). A write to a name in
+      # scope outside is a cell, not a `let`. The names an arm's
+      # `link` lines give are its own too (`case some` / `link
+      # key` is `Maybe::Some { value: key }`, E0425, item
+      # term-self-host-001-1086)
+      flex used, make list
+
+      walk used-names(closure-body)
+        take name
+
+        add-text(used, name)
+
+      flex captured, make list
+
+      walk used
+        take name
+
+        case
+          and
+            outer-locals.has(name)
+            not(param-names.has(name))
+            not(has-text(own-names, name))
+            not(st.cell-vars.has(name))
+            has-word(body, vname(name))
+
+          captured.push(name)
+
+      flex cells, make list
+
+      walk st.cell-vars.keys()
+        take name
+
+        flex rust-cell, vname(name)
+
+        firm borrow-index
+          index-of
+            bind value, body
+            bind search, '{rust-cell}.borrow'
+            bind start-index, 0
+
+        firm clone-index
+          index-of
+            bind value, body
+            bind search, '{rust-cell}.clone()'
+            bind start-index, 0
+
+        case
+          and
+            has-text(used, name)
+            not(has-text(own-names, name))
+            has-word(body, rust-cell)
+            or
+              is-minimum(borrow-index, 0)
+              is-minimum(clone-index, 0)
+
+          cells.push(name)
+
+      case is-above(captured.length, 0)
+        flex wanted-caps, make hash
+
+        walk captured
+          take name
+
+          wanted-caps.set(name, true)
+
+        flex cap-bag
+          make var-type-bag
+            bind types, make hash
+
+        collect-var-types-body
+          bind body, closure-body
+          bind wanted, wanted-caps
+          bind out, cap-bag
+
+        walk captured
+          take name
+
+          fork
+            case cap-bag.types.has(name)
+              flex cap-type, cap-bag.types.get(name)
+
+              note-clone
+                make some, cap-type
+                st
+                facts
+
+              case
+                or
+                  st.owned-names.has(name)
+                  st.stack-names.has(name)
+
+                clone-collection-elements
+                  bind known, cap-type
+                  bind st
+                  bind facts
+            miss
+              flex absent, make none
+
+              note-clone(absent, st, facts)
+
+      flex clones, make list
+
+      walk cells
+        take name
+
+        clones.push('let {vname(name)} = {vname(name)}.clone();')
+
+      walk captured
+        take name
+
+        clones.push('let {vname(name)} = {vname(name)}.clone();')
+
+      flex handle-clones, join-texts(clones, ' ')
+      flex inner-clones, ''
+
+      case closure-async
+        save inner-clones, handle-clones
+
+      save st.cell-vars, previous-cells
+      save st.assigned-vars, previous-assigned
+
+      # a closure whose body is one `return x;` is `move |a| x`,
+      # unless the value borrows
+      flex lone, js-trim(body)
+      flex expression, make none
+
+      case
+        and
+          not(closure-async)
+          not(closure-raising)
+          is-equal(closure-body.length, 1)
+          starts-with(lone, 'return ')
+          ends-with(lone, ';')
+
+        case
+          and
+            is-equal(statement-form(get(closure-body, 0)), 'return')
+            not(borrows(lone))
+
+          flex inner, substring(lone, 7, subtract(lone.length, 1))
+          save expression, make some, inner
+
+      flex has-output, is-unequal(kind-of(closure-output), '')
+
+      case and(closure-async, has-output)
+        save st.boxed-futures, true
+
+      flex pinned, 'std::boxed::Box::pin(async move \{ {body} \})'
+
+      case and(closure-async, has-output)
+        save pinned
+          '__term_boxed::<{spell(closure-output, facts)}, _>(async move \{ {body} \})'
+
+      # its answer spelled, since nothing else tells rustc the
+      # raise's type. An answer only the call site's hint gave
+      # is the callee's DECLARED slot, which may name the
+      # callee's generic letters (`Vec<T>` for render-each's
+      # `items`), undeclared here: each is spelled `_`, which
+      # rustc reads off the closure's body (release 2.9.0)
+      flex raising-answer, '()'
+
+      case has-output
+        save raising-answer, spell(closure-output, facts)
+
+        case and(from-hint, is-above(hint-letters.length, 0))
+          sift closure-output
+            case some
+              take hinted-known
+
+              save raising-answer
+                spell-holed(with-holes(hinted-known, hint-letters), facts)
+
+            case none
+              flex nothing, 0
+
+      save raising-answer
+        'std::result::Result<{raising-answer}, TermException>'
+
+      case and(closure-async, closure-raising)
+        save st.boxed-futures, true
+
+        save pinned
+          '__term_boxed::<{raising-answer}, _>(async move \{ {body} \})'
+
+      flex boxed, 'std::rc::Rc::new(move |{params}| \{ {body} \})'
+
+      case closure-raising
+        save st.carries, true
+
+        save boxed
+          'std::rc::Rc::new(move |{params}| -> {raising-answer} \{ {body} \})'
+
+      sift expression
+        case some
+          take known
+          save boxed, 'std::rc::Rc::new(move |{params}| {known})'
+        case none
+          flex nothing, 0
+
+      case closure-async
+        save boxed
+          'std::rc::Rc::new(move |{params}| \{ {inner-clones} {pinned} \})'
+
+      case is-present(handle-clones)
+        back '\{ {handle-clones} {boxed} \}'
+
+      back boxed
+
+    miss back ''
+
+# a callee's declared slot type with each of its generic
+# `letters` made a hole, the variable -1, which `spell-holed`
+# spells `_` (a raising closure's answer, above)
+task with-holes, mark private
+  take given, like type
+  take letters, like list text
+  like type
+
+  sift given
+    case named
+      take name, name hole-name
+      take args, name hole-args
+
+      flex args, make list
+
+      walk hole-args
+        take arg
+
+        args.push(with-holes(arg, letters))
+
+      case
+        and
+          has-text(letters, hole-name)
+          is-equal(args.length, 0)
+
+        back
+          make type.variable
+            bind id, -1
+
+      back
+        make type.named
+          bind name, hole-name
+          bind args
+
+    case array
+      take hole-element
+
+      back
+        make type.array
+          bind element, with-holes(hole-element, letters)
+
+    case map
+      take key, name hole-key
+      take value, name hole-value
+
+      back
+        make type.map
+          bind key, with-holes(hole-key, letters)
+          bind value, with-holes(hole-value, letters)
+
+    miss back given
+
+# a type spelled with its holes (the variable -1, `with-holes`)
+# as `_`, which a closure's own signature may hold
+task spell-holed, mark private
+  take given, like type
+  take facts, like rust-facts
+  like text
+
+  flex context, facts.context
+  flex saved, context.var-names
+  flex widened, make hash
+
+  walk saved.keys()
+    take id
+
+    widened.set(id, saved.get(id))
+
+  widened.set(-1, '_')
+
+  save context.var-names, widened
+  flex spelled, rust-type-of(given, context)
+  save context.var-names, saved
+
+  back spelled
+
+task mark-keys, mark private
+  take given, like maybe, like type
+  take is-key, like boolean
+  take marks, like rust-key-marks
+  take facts, like rust-facts
+
+  sift given
+    case some
+      take known
+
+      sift known
+        case variable
+          take variable-id
+
+          case
+            and
+              is-key
+              not(has-number(marks.ids, variable-id))
+
+            marks.ids.push(variable-id)
+
+        case map
+          take key, name map-key
+          take value, name map-value
+
+          flex key, make some, map-key
+
+          mark-keys
+            bind given, key
+            bind is-key, true
+            bind marks
+            bind facts
+
+          flex value, make some, map-value
+
+          mark-keys
+            bind given, value
+            bind is-key, false
+            bind marks
+            bind facts
+
+        case array
+          take element
+
+          flex inner, make some, element
+
+          mark-keys
+            bind given, inner
+            bind is-key, false
+            bind marks
+            bind facts
+
+        case function
+          take params, name fn-params
+          take result, name fn-result
+
+          walk fn-params
+            take param
+
+            flex one, make some, param
+
+            mark-keys
+              bind given, one
+              bind is-key, false
+              bind marks
+              bind facts
+
+          flex result, make some, fn-result
+
+          mark-keys
+            bind given, result
+            bind is-key, false
+            bind marks
+            bind facts
+
+        case named
+          take name, name type-name
+          take args, name type-args
+
+          case is-key
+            add-text(marks.names, pascal(type-name))
+
+          # the props argument of `exception` is boxed in the
+          # carrier, never a generic (decision 085)
+          case is-equal(type-name, 'exception')
+            back
+
+          flex key-args, make list
+
+          case facts.form-key-indices.has(type-name)
+            save key-args, facts.form-key-indices.get(type-name)
+
+          walk type-args
+            take arg
+            take at
+
+            flex one, make some, arg
+
+            mark-keys(one, has-number(key-args, at), marks, facts)
+
+        miss flex nothing, 0
+
+    case none
+      flex nothing, 0
+
+task scan-named, mark private
+  take given, like maybe, like type
+  take out, like list text
+
+  sift given
+    case some
+      take known
+
+      sift known
+        case named
+          take name, name type-name
+          take args, name type-args
+
+          add-text(out, pascal(type-name))
+
+          # the props argument of `exception` is boxed in the
+          # carrier, never a generic (decision 085)
+          case is-equal(type-name, 'exception')
+            back
+
+          walk type-args
+            take arg
+
+            flex one, make some, arg
+
+            scan-named(one, out)
+
+        case array
+          take element
+
+          flex inner, make some, element
+
+          scan-named(inner, out)
+
+        case map
+          take key, name map-key
+          take value, name map-value
+
+          flex key, make some, map-key
+
+          scan-named(key, out)
+
+          flex value, make some, map-value
+
+          scan-named(value, out)
+
+        case function
+          take params, name fn-params
+          take result, name fn-result
+
+          walk fn-params
+            take param
+
+            flex one, make some, param
+
+            scan-named(one, out)
+
+          flex result, make some, fn-result
+
+          scan-named(result, out)
+
+        miss flex nothing, 0
+
+    case none
+      flex nothing, 0
+
+# a generic's bound: `Clone` and `'static` always, the key rule
+# for a map key, `PartialEq` for a list searched, `Display` for
+# one joined
+task generic-bound, mark private
+  take name, like text
+  take is-key, like boolean
+  take is-eq, like boolean
+  take is-display, like boolean
+  like text
+
+  flex traits, make list
+
+  traits.push('Clone')
+  traits.push('\'static')
+
+  fork
+    case is-key
+      traits.push('PartialEq')
+      traits.push('TermHash')
+    miss
+      case is-eq
+        traits.push('PartialEq')
+
+  case is-display
+    traits.push('std::fmt::Display')
+
+  back '{name}: {join-texts(traits, ' + ')}'
+
+# every arm of a match ends in a `return` of a value, or in such
+# a match again
+task match-answers, mark private
+  take node, like statement
+  like boolean
+
+  sift node
+    case match
+      take subject, name match-subject
+      take cases, name match-cases
+      take otherwise, name match-otherwise
+
+      walk match-cases
+        take branch
+
+        case not(body-answers(branch.body))
+          back false
+
+      sift match-otherwise
+        case some
+          take known
+          back body-answers(known)
+        case none
+          back true
+
+    miss back false
+
+task body-answers, mark private
+  take body, like list statement
+  like boolean
+
+  sift last-statement(body)
+    case some
+      take end
+
+      sift end
+        case return
+          take value, name return-value
+
+          sift return-value
+            case some
+              back true
+            case none
+              back false
+
+        case match
+          back match-answers(end)
+        miss back false
+
+    case none
+      back false
+
+# the matches nested in tail position: the last statement of an
+# arm of the final match, itself every arm answering
+task mark-nested, mark private
+  take node, like statement
+  take st, like rust-state
+
+  sift node
+    case match
+      take subject, name match-subject
+      take cases, name match-cases
+      take otherwise, name match-otherwise
+
+      flex bodies, make list
+
+      walk match-cases
+        take branch
+
+        bodies.push(branch.body)
+
+      sift match-otherwise
+        case some
+          take known
+          bodies.push(known)
+        case none
+          flex nothing, 0
+
+      walk bodies
+        take body
+
+        sift last-statement(body)
+          case some
+            take end
+
+            case
+              and
+                is-equal(statement-form(end), 'match')
+                match-answers(end)
+
+              st.tail-matches.push(end)
+              mark-nested(end, st)
+
+          case none
+            flex nothing, 0
+
+    miss flex nothing, 0
+
+task closes-branch, mark private
+  take line, like text
+  take close, like tail-close
+  like boolean
+
+  case close.is-match
+    back is-equal(line, '{pad(add(close.depth, 2))}\}')
+
+  flex head, '{pad(add(close.depth, 1))}\}'
+
+  case is-equal(line, head)
+    back true
+
+  back starts-with(line, '{head} else')
+
+task split-lines, mark private
+  take text, like text
+  like list text-line
+
+  flex out, make list
+  flex chunk, make list
+
+  walk to-runes(text)
+    take code
+
+    fork
+      case terminator-code(code)
+        flex end-codes, make list
+        end-codes.push(code)
+
+        flex line
+          make text-line
+            bind body, from-runes(chunk)
+            bind ending, from-runes(end-codes)
+
+        out.push(line)
+
+        save chunk, make list
+      miss
+        chunk.push(code)
+
+  flex last
+    make text-line
+      bind body, from-runes(chunk)
+      bind ending, ''
+
+  out.push(last)
+  back out
+
+# the last `return x;` of each arm or branch of the final match
+# or `if` chain is the arm's value
+task tail-branches, mark private
+  take text, like text
+  take close, like tail-close
+  like text
+
+  flex lines, split-lines(text)
+  flex marker, '{pad(close.inner)}return '
+  flex out-parts, make list
+
+  walk lines
+    take line
+    take at
+
+    flex body, line.body
+
+    case
+      and
+        starts-with(body, marker)
+        ends-with(body, ';')
+        is-minimum(body.length, add(marker.length, 1))
+        is-equal(line.ending, '\n')
+
+      case is-below(add(at, 1), lines.length)
+        case closes-branch(get(lines, add(at, 1)).body, close)
+          flex value, substring(body, marker.length, subtract(body.length, 1))
+
+          case not(borrows-at-tail(value))
+            save body, '{pad(close.inner)}{value}'
+
+    out-parts.push('{body}{line.ending}')
+
+  back join-texts(out-parts, '')
+
+# a function's final `return x;` is its tail expression `x`
+# (clippy: needless_return)
+task tailed, mark private
+  take text, like text
+  take shape, like task-tail
+  like text
+
+  flex depth, shape.depth
+  flex last-form, ''
+
+  sift shape.last
+    case some
+      take known
+      save last-form, statement-form(known)
+    case none
+      flex nothing, 0
+
+  case
+    and
+      or
+        is-equal(last-form, 'match')
+        is-equal(last-form, 'if')
+      is-absent(shape.tail)
+
+    flex word, 'if '
+
+    case is-equal(last-form, 'match')
+      save word, 'match '
+
+    flex lead, '{pad(add(depth, 1))}{word}'
+    flex head, add(last-index-of(text, '\n{lead}'), 1)
+
+    case is-equal(head, 0)
+      save head, -1
+
+      case starts-with(text, lead)
+        save head, 0
+
+    case
+      or
+        is-below(head, 0)
+        not(ends-with(text, '{pad(add(depth, 1))}\}'))
+
+      back text
+
+    flex inner, add(depth, 2)
+
+    case is-equal(last-form, 'match')
+      save inner, add(depth, 3)
+
+    flex close
+      make tail-close
+        bind inner
+        bind is-match, is-equal(last-form, 'match')
+        bind depth
+
+    back '{substring(text, 0, head)}{tail-branches(substring(text, head, text.length), close)}'
+
+  flex marker, '{pad(add(depth, 1))}return '
+  flex at, 0
+
+  case not(starts-with(text, marker))
+    save at, add(last-index-of(text, '\n{marker}'), 1)
+
+  case
+    or
+      is-unequal(last-form, 'return')
+      is-present(shape.tail)
+      and
+        is-equal(at, 0)
+        not(starts-with(text, marker))
+      not(ends-with(text, ';'))
+
+    back text
+
+  flex value
+    substring(text, add(at, marker.length), subtract(text.length, 1))
+
+  # the line found must start the final statement
+  flex rest-lines, split(value, '\n')
+
+  walk rest-lines
+    take line
+    take k
+
+    case
+      and
+        is-above(k, 0)
+        is-unequal(js-trim(line), '')
+        not(starts-with(line, pad(add(depth, 1))))
+
+      back text
+
+  # a value that borrows stays a `return` statement
+  case borrows-at-tail(value)
+    back text
+
+  case is-equal(value, '()')
+    flex cut, subtract(at, 1)
+
+    case is-below(cut, 0)
+      save cut, 0
+
+    back
+      substring
+        bind value, text
+        bind start-index, 0
+        bind end-index, cut
+
+  back '{substring(text, 0, at)}{pad(add(depth, 1))}{value}'
+
+task unwrap-loan-param-type, mark private
+  take given, like maybe, like type
+  like maybe, like type
+
+  sift given
+    case some
+      take known
+
+      sift known
+        case named
+          take name, name type-name
+          take args, name type-args
+
+          case
+            and
+              or
+                is-equal(type-name, 'loan')
+                is-equal(type-name, 'loan-mutable')
+              is-above(type-args.length, 0)
+
+            back make some, type-args.get(0)
+
+        miss firm nothing, 0
+
+    case none
+      firm nothing, 0
+
+  back given
+
+task is-mutable-loan-param-type, mark private
+  take given, like maybe, like type
+  like boolean
+
+  sift given
+    case some
+      take known
+
+      sift known
+        case named
+          take name, name type-name
+          back is-equal(type-name, 'loan-mutable')
+        miss back false
+
+    case none
+      back false
+
+task param-text, mark private
+  take param, like function-param
+  take at, like number
+  take fn-name, like text
+  take facts, like rust-facts
+  like text
+
+  flex given, param.type
+  firm effective, unwrap-loan-param-type(given)
+  firm is-mut-loan, is-mutable-loan-param-type(given)
+
+  # a record the task only reads is borrowed, a text it only
+  # reads as text is a `&str`, and a bytes buffer it only reads
+  # is a `&[u8]`; explicit `loan` / `loan-mutable` parameters
+  # lower directly to `&T`/`&mut T`/`&str`/`&[u8]`
+  case facts.borrow-params.has(fn-name)
+    case has-number(facts.borrow-params.get(fn-name), at)
+      case is-equal(kind-of(effective), 'string')
+        back '{vname(param.name)}: &str'
+      case is-equal(kind-of(effective), 'bytes')
+        back '{vname(param.name)}: &[u8]'
+      case is-mut-loan
+        back '{vname(param.name)}: &mut {spell(effective, facts)}'
+
+      back '{vname(param.name)}: &{spell(effective, facts)}'
+
+  case facts.lend-params.has(fn-name)
+    flex lend, facts.lend-params.get(fn-name)
+
+    case
+      and
+        lend.has(at)
+        is-equal(kind-of(effective), 'array')
+
+      # a slice either way: a lent list is read and written slot
+      # by slot, never grown (clippy: ptr_arg)
+      flex element, spell-element(effective, facts)
+
+      case is-equal(lend.get(at), 'write')
+        back '{vname(param.name)}: &mut [{element}]'
+
+      back '{vname(param.name)}: &[{element}]'
+
+  case facts.impl-fn-params.has(fn-name)
+    case has-number(facts.impl-fn-params.get(fn-name), at)
+      sift given
+        case some
+          take known
+
+          sift known
+            case function
+              take params, name fn-params
+              take result, name fn-result
+              back '{vname(param.name)}: {impl-fn-type(fn-params, fn-result, facts.context, type-raises(given))}'
+
+            miss flex nothing, 0
+
+        case none
+          flex nothing, 0
+
+  back '{vname(param.name)}: {spell(given, facts)}'
+
+# whether a task wrote its result (`like void` is written; a
+# task with no `like` is not), read off the signature as
+# written, since the checker fills an unwritten result with unit
+task result-written, mark private
+  take node, like statement
+  like boolean
+
+  sift node
+    case function
+      take declared
+
+      sift declared
+        case some
+          take signature
+
+          sift signature.result
+            case some
+              back true
+            case none
+              back false
+
+        case none
+          back false
+
+    miss back false
+
+  back false
+
+task rust-platform-native-body, mark private
+  take fn-host-name, like text
+  take fn-host-module, like text
+  take fn-host-owner, like text
+  take fn-hook-kind, like text
+  take fn-dispatch, like text
+  take fn-params, like list function-param
+  take erased-param-indices, like hash number, boolean
+  take fn-async, like boolean
+  take depth, like number
+  like text
+
+  flex active-params, make list
+  flex index, 0
+
+  walk fn-params
+    take param
+
+    case not(erased-param-indices.has(index))
+      active-params.push(param)
+
+    save index, add(index, 1)
+
+  flex has-self, false
+
+  case is-above(active-params.length, 0)
+    case is-equal(get(active-params, 0).name, 'self')
+      save has-self, true
+
+  flex argument-texts, make list
+  flex start-at, 0
+
+  case has-self
+    save start-at, 1
+
+  flex position, start-at
+
+  walk case, is-below(position, active-params.length)
+    firm one, get(active-params, position)
+
+    argument-texts.push(vname(one.name))
+
+    save position, add(position, 1)
+
+  firm arguments-joined, join-texts(argument-texts, ', ')
+  flex call-expression, ''
+
+  fork
+    case is-equal(fn-hook-kind, 'make')
+      flex mode, fn-dispatch
+
+      case is-absent(mode)
+        save mode, 'new'
+
+      fork
+        case is-equal(mode, 'form')
+          flex literal-entries, make list
+
+          walk active-params
+            take one
+
+            flex member-key, snake(one.name)
+
+            case is-present(one.host-name)
+              save member-key, one.host-name
+
+            literal-entries.push('{member-key}: {vname(one.name)}')
+
+          flex owner-target, fn-host-owner
+
+          case is-absent(owner-target)
+            save owner-target, fn-host-name
+
+          save call-expression
+            '{owner-target} \{ {join-texts(literal-entries, ', ')} \}'
+        miss
+          fork
+            case is-equal(mode, 'free')
+              save call-expression, '{fn-host-name}({arguments-joined})'
+            miss
+              fork
+                case is-equal(mode, 'call')
+                  fork
+                    case is-present(fn-host-owner)
+                      save call-expression
+                        '{fn-host-owner}::{fn-host-name}({arguments-joined})'
+                    miss
+                      save call-expression, '{fn-host-name}({arguments-joined})'
+                miss
+                  flex constructor-method, fn-host-name
+
+                  case
+                    or
+                      is-absent(constructor-method)
+                      is-equal(constructor-method, 'make')
+                      is-equal(constructor-method, fn-host-owner)
+
+                    save constructor-method, 'new'
+
+                  fork
+                    case is-present(fn-host-owner)
+                      save call-expression
+                        '{fn-host-owner}::{constructor-method}({arguments-joined})'
+                    miss
+                      save call-expression, '{fn-host-name}::new({arguments-joined})'
+    miss
+      fork
+        case is-equal(fn-hook-kind, 'free')
+          save call-expression, 'drop({vname('self')})'
+        miss
+          fork
+            case is-equal(fn-hook-kind, 'get')
+              flex index-text, ''
+
+              case is-above(argument-texts.length, 0)
+                save index-text, get(argument-texts, 0)
+
+              save call-expression, '{vname('self')}[{index-text}]'
+            miss
+              fork
+                case is-equal(fn-hook-kind, 'save')
+                  flex index-text, ''
+                  flex value-text, '()'
+
+                  case is-above(argument-texts.length, 0)
+                    save index-text, get(argument-texts, 0)
+
+                  case is-above(argument-texts.length, 1)
+                    save value-text, get(argument-texts, 1)
+
+                  save call-expression, '{vname('self')}[{index-text}] = {value-text}'
+                miss
+                  fork
+                    case is-equal(fn-hook-kind, 'call')
+                      save call-expression, '({vname('self')})({arguments-joined})'
+                    miss
+                      fork
+                        case is-equal(fn-hook-kind, 'walk')
+                          save call-expression, '{vname('self')}.into_iter()'
+                        miss
+                          fork
+                            case has-self
+                              save call-expression
+                                '{vname('self')}.{fn-host-name}({arguments-joined})'
+                            miss
+                              fork
+                                case is-present(fn-host-owner)
+                                  save call-expression
+                                    '{fn-host-owner}::{fn-host-name}({arguments-joined})'
+                                miss
+                                  firm host-sep-index
+                                    index-of
+                                      bind value, fn-host-name
+                                      bind search, '::'
+                                      bind start-index, 0
+
+                                  fork
+                                    case is-minimum(host-sep-index, 0)
+                                      save call-expression
+                                        '{fn-host-name}({arguments-joined})'
+                                    miss
+                                      fork
+                                        case starts-with(fn-host-module, 'rust:')
+                                          firm rust-mod
+                                            substring fn-host-module
+                                              5
+                                              fn-host-module.length
+
+                                          save call-expression
+                                            '{rust-mod}::{fn-host-name}({arguments-joined})'
+                                        miss
+                                          save call-expression
+                                            '{fn-host-name}({arguments-joined})'
+
+  case fn-async
+    save call-expression, '{call-expression}.await'
+
+  back '{pad(add(depth, 1))}{call-expression}'
+
+task emit-function
+  take dispatch, like emit-dispatch
+  take node, like statement
+  take depth, like number
+  take st, like rust-state
+  take facts, like rust-facts
+  like text
+
+  sift node
+    case function
+      take name, name fn-name
+      take params, name fn-params
+      take body, name fn-body
+      take result, name fn-result
+      take result-width, name fn-result-width
+      take generics, name fn-generics
+      take async, name fn-async
+      take host-name, name fn-host-name
+      take host-module, name fn-host-module
+      take host-owner, name fn-host-owner
+      take hook-kind, name fn-hook-kind
+      take dispatch, name fn-dispatch
+      take lace-spec, name fn-lace-spec
+
+      sift fn-lace-spec
+        case some
+          take lace-decl
+
+          firm merged-lace
+            with-lace-merged-signature
+              bind declaration, lace-decl
+              bind function-name, fn-name
+              bind parameters, fn-params
+
+          back emit-lace-rust(merged-lace)
+
+        case none
+          flex ignored-lace, 0
+
+      flex is-platform-native
+        and
+          is-equal(fn-body.length, 0)
+          is-present(fn-host-name)
+
+      # zero-cost proof erasure: skip rule / theorem / axiom /
+      # Prop-returning declarations
+      case is-erased-function(node, facts.inspect-forms)
+        back ''
+
+      flex fn-erased-vars
+        erased-vars-of-fn
+          bind generics, fn-generics
+          bind params, fn-params
+          bind inspect-forms, facts.inspect-forms
+
+      flex erased-param-indices, make hash
+
+      walk fn-params
+        take param
+        take at
+
+        case
+          is-erased-fn-param
+            bind param
+            bind inspect-forms, facts.inspect-forms
+            bind erased-vars, fn-erased-vars
+
+          save erased-param-indices.{at}, true
+
+      case is-above(erased-param-indices.keys().length, 0)
+        save st.erased-fn-params.{fn-name}, erased-param-indices
+
+      flex previous-erased-vars, st.erased-vars
+      save st.erased-vars, fn-erased-vars
+
+      # the names this function binds itself shadow a
+      # module-level constant of the same name
+      flex locals, make hash
+
+      walk fn-params
+        take param
+        take at
+
+        case not(erased-param-indices.has(at))
+          locals.set(param.name, true)
+
+      walk let-names(fn-body)
+        take name
+
+        locals.set(name, true)
+
+      save st.local-names, locals
+
+      # the inference variables in the signature, each a fresh
+      # letter, and the generics in a map key
+      flex ids, make list
+
+      walk fn-params
+        take param
+        take at
+
+        case not(erased-param-indices.has(at))
+          walk collect-vars(param.type)
+            take id
+
+            case not(has-number(ids, id))
+              ids.push(id)
+
+      walk collect-vars(fn-result)
+        take id
+
+        case not(has-number(ids, id))
+          ids.push(id)
+
+      flex marks
+        make rust-key-marks
+          bind ids, make list
+          bind names, make list
+
+      walk fn-params
+        take param
+        take at
+
+        case not(erased-param-indices.has(at))
+          mark-keys
+            bind given, param.type
+            bind is-key, false
+            bind marks
+            bind facts
+
+      mark-keys
+        bind given, fn-result
+        bind is-key, false
+        bind marks
+        bind facts
+
+      # which declared generics actually appear in the signature
+      flex named-in-sig, make list
+
+      walk fn-params
+        take param
+        take at
+
+        case not(erased-param-indices.has(at))
+          scan-named(param.type, named-in-sig)
+
+      scan-named(fn-result, named-in-sig)
+
+      flex array-bounds, collect-array-bounds(fn-body)
+      flex pool, split('T U V W X Y Z A B C', ' ')
+      flex used, make list
+
+      walk fn-generics
+        take generic
+
+        add-text(used, pascal(generic.name))
+
+      flex context, facts.context
+      save context.var-names, make hash
+      flex fresh, make list
+
+      walk ids
+        take id
+
+        flex letter, 'T{id}'
+        flex found, false
+
+        walk pool
+          take one
+
+          case and(not(found), not(has-text(used, one)))
+            save letter, one
+            save found, true
+
+        add-text(used, letter)
+        context.var-names.set(id, letter)
+
+        fresh.push
+          generic-bound letter
+            or
+              has-number(marks.ids, id)
+              has-number(array-bounds.key-ids, id)
+            has-number(array-bounds.eq-ids, id)
+            has-number(array-bounds.display-ids, id)
+
+      # a trait-bounded generic adds its traits to the bound,
+      # every `need` of its head (`bounds`, or the one `need` of
+      # a head written before several were allowed):
+      # `T: Sizer + Namer`, where the first alone was written
+      # (item term-self-host-001-1789)
+      flex need-trait, make hash
+
+      walk fn-generics
+        take generic
+
+        flex trait-names, make list
+
+        walk generic.bounds
+          take bound
+
+          flex bound-name, pascal(bound.mask)
+
+          case is-above(bound.args.length, 0)
+            flex bound-args, make list
+
+            walk bound.args
+              take bound-arg
+
+              bound-args.push(spell-type(bound-arg, facts))
+
+            firm generic-bound-name
+              '{bound-name}\<{join-texts(bound-args, ', ')}\>'
+
+            save bound-name, generic-bound-name
+
+          trait-names.push(bound-name)
+
+        case
+          and
+            is-equal(trait-names.length, 0)
+            is-present(generic.need)
+
+          trait-names.push(pascal(generic.need))
+
+        case is-above(trait-names.length, 0)
+          need-trait.set(pascal(generic.name), join-texts(trait-names, ' + '))
+
+      flex decls, make list
+
+      walk fn-generics
+        take generic
+
+        flex name, pascal(generic.name)
+
+        case has-text(named-in-sig, name)
+          flex base
+            generic-bound name
+              or
+                has-text(marks.names, name)
+                has-text(array-bounds.key-names, name)
+              has-text(array-bounds.eq-names, name)
+              has-text(array-bounds.display-names, name)
+
+          case need-trait.has(name)
+            firm extended-base, '{base} + {need-trait.get(name)}'
+            save base, extended-base
+
+          decls.push(base)
+
+      walk fresh
+        take one
+
+        decls.push(one)
+
+      flex generics, ''
+
+      case is-above(decls.length, 0)
+        save generics, '\<{join-texts(decls, ', ')}\>'
+
+      flex param-texts, make list
+
+      walk fn-params
+        take param
+        take at
+
+        case not(erased-param-indices.has(at))
+          param-texts.push
+            param-text
+              bind param
+              bind at
+              bind fn-name
+              bind facts
+
+      flex params, join-texts(param-texts, ', ')
+      flex previous-lent, st.lent-names
+      flex previous-owned, st.owned-names
+      flex previous-owned-maps, st.owned-maps
+      flex previous-fresh, st.emitting-fresh
+      flex previous-borrowed, st.borrowed-names
+      flex previous-slices, st.slice-names
+      flex previous-static-strs, st.static-str-locals
+      flex previous-stack, st.stack-names
+
+      # what the face works out for this task: the texts read
+      # through cursors, the slice keys, the owned list locals,
+      # and the last reads and slot takes it answers by node
+      # until `leave-task`
+      flex entry, facts.enter-task(node)
+      save st.slice-names, flag-set(entry.slice-names)
+      save st.static-str-locals, make hash
+      flex borrowed, make hash
+
+      case facts.borrow-params.has(fn-name)
+        flex borrow, facts.borrow-params.get(fn-name)
+
+        walk fn-params
+          take param
+          take at
+
+          case has-number(borrow, at)
+            borrowed.set(param.name, true)
+
+      save st.borrowed-names, borrowed
+      flex owned, make hash
+
+      walk entry.owned
+        take one
+
+        owned.set(one.name, one.writes)
+
+      firm unboxed, analyze-unboxed-collections(node)
+
+      walk unboxed.lists.keys()
+        take list-name
+
+        case
+          and
+            not(st.cell-vars.has(list-name))
+            not(owned.has(list-name))
+
+          owned.set(list-name, unboxed.lists.get(list-name))
+
+      save st.owned-names, owned
+      flex owned-maps, make hash
+
+      walk unboxed.maps.keys()
+        take map-name
+
+        case not(st.cell-vars.has(map-name))
+          owned-maps.set(map-name, unboxed.maps.get(map-name))
+
+      save st.owned-maps, owned-maps
+      flex stack, make hash
+
+      case
+        and
+          not(fn-async)
+          facts.stack-lists.has(fn-name)
+
+        save stack, flag-set(facts.stack-lists.get(fn-name))
+
+      save st.stack-names, stack
+      save st.emitting-fresh, facts.fresh-lists.has(fn-name)
+      flex lent, make hash
+
+      case facts.lend-params.has(fn-name)
+        flex lend, facts.lend-params.get(fn-name)
+
+        walk fn-params
+          take param
+          take at
+
+          case lend.has(at)
+            lent.set(param.name, lend.get(at))
+
+      walk entry.owned
+        take one
+
+        lent.set(one.name, 'write')
+
+      walk unboxed.lists.keys()
+        take list-name
+
+        case not(st.cell-vars.has(list-name))
+          lent.set(list-name, 'write')
+
+      save st.lent-names, lent
+
+      # a task with no declared result but a valued `send back`
+      # answers the boxed dynamic. A written `like void` is a
+      # declared result: its `send back` of a host call (typed
+      # dynamic) answers `()` as the host call does
+      flex declared, fn-result
+      flex result-kind, kind-of(fn-result)
+
+      case
+        and
+          or
+            is-absent(result-kind)
+            is-equal(result-kind, 'unit')
+          not(result-written(node))
+
+        case has-valued-return(fn-body)
+          flex boxed, unknown-type()
+          save declared, make some, boxed
+
+      flex declared-kind, kind-of(declared)
+
+      # a task that answers a fresh list answers the `Vec`
+      # itself
+      flex plain-result, ''
+
+      fork
+        case
+          and
+            st.emitting-fresh
+            is-equal(declared-kind, 'array')
+
+          save plain-result, 'Vec<{spell-element(declared, facts)}\>'
+        miss
+          case
+            and
+              is-present(declared-kind)
+              is-unequal(declared-kind, 'unit')
+
+            save plain-result, spell(declared, facts)
+
+      flex raises, facts.raising.has(fn-name)
+
+      case raises
+        save st.carries, true
+
+      flex ret, ''
+
+      fork
+        case raises
+          flex ok, plain-result
+
+          case is-absent(ok)
+            save ok, '()'
+
+          save ret, ' -> std::result::Result<{ok}, TermException>'
+        miss
+          case is-present(plain-result)
+            save ret, ' -> {plain-result}'
+
+      flex previous-raising, st.current-raising
+      flex previous-async, st.current-async
+      save st.current-async, fn-async
+      flex previous-result, st.current-result
+      flex previous-fn, st.current-fn
+      save st.current-fn, fn-name
+      flex previous-params, st.current-params
+
+      # its parameters and every name its body binds
+      # (`bound-names-into`): a call through one is never the
+      # task of that name, so it takes no `?` (seam-0029)
+      flex param-names, make hash
+
+      walk fn-params
+        take param
+
+        param-names.set(param.name, true)
+
+      walk statement-handles(fn-body)
+        take bound-handle
+
+        bound-names-into(bound-handle, param-names)
+
+      save st.current-params, param-names
+      save st.current-raising, raises
+      save st.current-result, declared
+
+      # the parameters whose slot answers `Result`: a raising
+      # instance's, or a slot that declares a set
+      flex previous-slots, st.raising-slots
+      flex previous-local-raising-slots, st.local-raising-slots
+      flex previous-non-raising-closures, st.non-raising-closures
+      flex previous-active-loops, st.active-loops
+      flex own-slots, make hash
+
+      walk fn-params
+        take param
+
+        case type-raises(param.type)
+          own-slots.set(param.name, true)
+
+      save st.raising-slots, own-slots
+      save st.local-raising-slots, collect-local-raising-slots(fn-body, facts)
+      save st.non-raising-closures, make hash
+      save st.active-loops, make list
+
+      # names a nested closure assigns to are boxed in
+      # `Rc<RefCell>` for this whole body
+      flex previous-cells, st.cell-vars
+      flex previous-typed-caught-carriers, st.typed-caught-carriers
+      save st.cell-vars, flag-set(mutated-captures(fn-body))
+      save st.typed-caught-carriers, make hash
+
+      # Determine if this function is eligible for native Rust
+      # `'__tco: loop` self-tail-call lowering (non-async,
+      # valued, no lent/borrowed/cell/erased parameters, no text
+      # cursors).
+      flex tco-eligible
+        and
+          facts.is-tail-task(fn-name)
+          not(fn-async)
+          is-above(fn-body.length, 0)
+          is-equal(entry.cursor-names.length, 0)
+
+      flex tco-param-names, make list
+
+      case tco-eligible
+        walk fn-params
+          take param
+          take at
+
+          fork
+            case
+              or
+                erased-param-indices.has(at)
+                st.cell-vars.has(param.name)
+                st.lent-names.has(param.name)
+                st.borrowed-names.has(param.name)
+
+              save tco-eligible, false
+            miss
+              tco-param-names.push(param.name)
+
+      # reassigned parameters (and all parameters in a TCO loop)
+      # are shadowed by `let mut`, a mutated capture by its
+      # handle
+      flex mutated, flag-set(reassigned(fn-body))
+      flex previous-assigned, st.assigned-vars
+      save st.assigned-vars, mutated
+      flex shadows, make list
+      flex tco-rebinds, make list
+
+      walk fn-params
+        take param
+        take at
+
+        case erased-param-indices.has(at)
+          turn next
+
+        fork
+          case st.cell-vars.has(param.name)
+            shadows.push '{pad(add(depth, 1))}let {vname(param.name)} = std::rc::Rc::new(std::cell::RefCell::new({vname(param.name)}));'
+          miss
+            fork
+              case tco-eligible
+                shadows.push '{pad(add(depth, 1))}let mut __tco_param_{at} = {vname(param.name)};'
+
+                fork
+                  case mutated.has(param.name)
+                    tco-rebinds.push '{pad(add(depth, 2))}let mut {vname(param.name)} = __tco_param_{at};'
+                  miss
+                    tco-rebinds.push '{pad(add(depth, 2))}let {vname(param.name)} = __tco_param_{at};'
+              miss
+                case mutated.has(param.name)
+                  shadows.push '{pad(add(depth, 1))}let mut {vname(param.name)} = {vname(param.name)};'
+
+      flex previous-returns-array, st.fn-returns-array
+      save st.fn-returns-array, is-equal(result-kind, 'array')
+      flex previous-move-args, st.move-args
+      flex moves, make hash
+
+      walk move-on-last-use(fn-body)
+        take name
+
+        # a cell-boxed name is read through its handle on every
+        # use, never moved
+        case not(st.cell-vars.has(name))
+          moves.set(name, true)
+
+      save st.move-args, moves
+
+      # a raising unit task falling off the end still answers
+      # `Ok`; a valued task ending in branching rustc cannot see
+      # cover every path marks the fall-through unreachable
+      flex last, last-statement(fn-body)
+      flex last-form, ''
+
+      sift last
+        case some
+          take known
+          save last-form, statement-form(known)
+        case none
+          flex nothing, 0
+
+      flex sees, rust-sees-divergence(last)
+
+      flex last-diverges
+        or
+          is-equal(last-form, 'return')
+          is-equal(last-form, 'throw')
+          sees
+
+      flex valued
+        and
+          is-present(result-kind)
+          is-unequal(result-kind, 'unit')
+
+      case not(valued)
+        save tco-eligible, false
+
+      flex previous-tco-active, st.tco-active
+      flex previous-tco-params, st.tco-params
+      save st.tco-active, tco-eligible
+      save st.tco-params, tco-param-names
+      flex tail, ''
+
+      fork
+        case
+          and
+            st.current-raising
+            not(valued)
+            not(last-diverges)
+
+          save tail, '{pad(add(depth, 1))}std::result::Result::Ok(())'
+        miss
+          case
+            and
+              rust-control-block-forms.has(last-form)
+              valued
+              not(sees)
+              not(tco-eligible)
+
+            save tail, '{pad(add(depth, 1))}unreachable!()'
+
+      # the matches nested in tail position answer their values
+      flex previous-tail-matches, st.tail-matches
+      save st.tail-matches, make list
+
+      case
+        and
+          is-equal(last-form, 'match')
+          is-absent(tail)
+          valued
+          not(tco-eligible)
+
+        sift last
+          case some
+            take known
+            mark-nested(known, st)
+          case none
+            flex nothing, 0
+
+      # a signature-only stub compiles: its body is the
+      # not-implemented panic
+      flex body-text, ''
+
+      fork
+        case is-equal(fn-body.length, 0)
+          fork
+            case is-platform-native
+              save body-text
+                rust-platform-native-body fn-host-name
+                  fn-host-module
+                  fn-host-owner
+                  fn-hook-kind
+                  fn-dispatch
+                  fn-params
+                  erased-param-indices
+                  fn-async
+                  depth
+            miss
+              save body-text
+                '{pad(add(depth, 1))}unimplemented!({json-text('stub: {fn-name}')})'
+        miss
+          flex parts, make list
+
+          walk shadows
+            take one
+
+            parts.push(one)
+
+          walk entry.cursor-names
+            take name
+
+            parts.push '{pad(add(depth, 1))}let mut {cursor-name(name)}: (usize, usize) = (0, 0);'
+
+          fork
+            case tco-eligible
+              flex loop-parts, make list
+
+              walk tco-rebinds
+                take rebind
+
+                loop-parts.push(rebind)
+
+              flex loop-body
+                dispatch-emit-block(dispatch, fn-body, add(depth, 2), st, facts)
+
+              case is-present(loop-body)
+                loop-parts.push(loop-body)
+
+              case is-present(tail)
+                loop-parts.push('{pad(1)}{tail}')
+
+              parts.push '{pad(add(depth, 1))}\'__tco: loop \{\n{join-texts(loop-parts, '\n')}\n{pad(add(depth, 1))}\}'
+            miss
+              flex shape
+                make task-tail
+                  bind last
+                  bind tail
+                  bind depth
+
+              flex written
+                tailed dispatch-emit-block(dispatch, fn-body, add(depth, 1), st, facts)
+                  shape
+
+              case is-present(written)
+                parts.push(written)
+
+              case is-present(tail)
+                parts.push(tail)
+
+          save body-text, join-texts(parts, '\n')
+
+      save st.tco-active, previous-tco-active
+      save st.tco-params, previous-tco-params
+      save st.tail-matches, previous-tail-matches
+      save st.raising-slots, previous-slots
+      save st.local-raising-slots, previous-local-raising-slots
+      save st.non-raising-closures, previous-non-raising-closures
+      save st.active-loops, previous-active-loops
+      save st.current-params, previous-params
+      save st.current-raising, previous-raising
+      save st.current-async, previous-async
+      save st.current-result, previous-result
+      save st.current-fn, previous-fn
+      save st.fn-returns-array, previous-returns-array
+      save st.lent-names, previous-lent
+      save st.owned-names, previous-owned
+      save st.owned-maps, previous-owned-maps
+      save st.emitting-fresh, previous-fresh
+      save st.borrowed-names, previous-borrowed
+      save st.slice-names, previous-slices
+      save st.static-str-locals, previous-static-strs
+      save st.stack-names, previous-stack
+      save st.move-args, previous-move-args
+      save st.cell-vars, previous-cells
+      save st.typed-caught-carriers, previous-typed-caught-carriers
+      save st.assigned-vars, previous-assigned
+      save st.erased-vars, previous-erased-vars
+
+      facts.leave-task()
+
+      flex async-mark, ''
+
+      case fn-async
+        save async-mark, 'async '
+
+      flex emitted
+        '{async-mark}fn {snake(fn-name)}{generics}({params}){ret} \{\n{body-text}\n{pad(depth)}\}'
+
+      case is-equal(depth, 0)
+        back append-float-guard-if-needed(emitted, st)
+
+      back emitted
+
+    miss back ''

@@ -1,0 +1,3436 @@
+# Normalization-by-evaluation core: closure evaluation, WHNF,
+# forcing, application, eliminators, and rigid reduction.
+
+load @fate/base/list
+  find list
+  find get
+
+load @fate/base/maybe
+  find maybe
+
+load @fate/base/result
+  find result
+
+load ./state
+  find judge-state
+  find conversion-cache-limit
+  find is-opaque-definition
+  find tick-eval
+  find level
+  find kernel-term
+  find closure-environment
+  find kernel-closure
+  find kernel-elim
+  find kernel-value
+  find term-closure
+  find rigid-name
+  find rigid-spine
+  find value-at
+  find judge-dispatch
+  find next-value-identity
+  find dispatch-same-concrete-type
+  find dispatch-apply-cast
+  find dispatch-reduce-cast
+
+load ./terms
+  find imaxes-of
+  find lit-level
+  find is-zero-level
+  find is-positive-level
+  find succ-level
+  find max-level
+  find eq-level
+  find mult-many
+  find neutral-var
+  find v-type
+  find v-prop
+  find v-sort
+  find v-lam
+  find extend-closure-environment
+  find closure-environment-from-list
+  find with-elim
+  find e-app
+  find e-j
+  find e-fst
+  find e-snd
+  find extend-stuck
+  find is-sort-value
+  find is-cast-const
+  find is-defined-rigid
+  find slice-from
+  find slice-to
+  find exact-ground-value-key
+  find kind-of
+  find level-of
+  find sort-level
+  find pi-sort
+  find sigma-sort
+
+task lookup-closure-environment, mark private
+  take environment, like closure-environment
+  take index, like number
+  like kernel-value
+
+  flex cursor, environment
+  flex remaining, index
+
+  walk case, is-minimum(remaining, 0)
+    sift cursor
+      case environment-empty
+        firm empty, like list kernel-value
+          make list
+
+        back value-at(empty, 0)
+
+      case environment-extend
+        take parent
+        take value
+
+        case is-equal(remaining, 0)
+          back value
+
+        save cursor, parent
+        save remaining, subtract(remaining, 1)
+
+  firm fallback, like list kernel-value
+    make list
+
+  back value-at(fallback, 0)
+
+# unfold a rigid constant that has a definition, replaying its
+# spine onto the definition's value
+task unfold-rigid
+  take dispatch, like judge-dispatch
+  take st, like judge-state
+  take name, like text
+  take sp, like list kernel-elim
+  like kernel-value
+
+  flex result, st.definition.get(name)
+
+  walk sp
+    take el
+
+    save result
+      replay
+        bind dispatch
+        bind st
+        bind result
+        bind el
+
+  back result
+
+task replay, mark private
+  take dispatch, like judge-dispatch
+  take st, like judge-state
+  take result, like kernel-value
+  take el, like kernel-elim
+  like kernel-value
+
+  sift el
+    case app
+      take arg
+
+      back
+        apply-value-with-dispatch
+          bind dispatch
+          bind st
+          bind given, result
+          bind x, arg
+
+    case fst
+      back
+        apply-fst-with-dispatch
+          bind dispatch
+          bind st
+          bind given, result
+
+    case snd
+      back
+        apply-snd-with-dispatch
+          bind dispatch
+          bind st
+          bind given, result
+
+    case j
+      take motive
+      take base
+
+      back
+        apply-j
+          bind dispatch
+          bind st
+          bind given, result
+          bind motive
+          bind base
+
+# head unfolds `whnf` takes in its loop
+task whnf-fuel
+  like number
+  back 262144
+
+# reduce a value to weak head normal form, firing saturated
+# kernel-native inductive eliminators, struct projections, and
+# observational cast, unfolding transparent definitions at the
+# head, and following metavariable solutions, bounded by fuel
+task whnf-with-dispatch
+  take dispatch, like judge-dispatch
+  take st, like judge-state
+  take val, like kernel-value
+  like kernel-value
+
+  flex current
+    force-with-dispatch
+      bind dispatch
+      bind st
+      bind val
+
+  flex cache-key, exact-ground-value-key(current, 12)
+
+  sift cache-key
+    case some
+      take key
+
+      case st.whnf-cache.has(key)
+        back st.whnf-cache.get(key)
+
+    case none
+      flex nothing, 0
+
+  flex fuel, whnf-fuel()
+
+  walk case, true
+    sift rigid-name(current)
+      case some
+        take name
+
+        firm sift-target-172
+          reduce-rigid-value
+            bind dispatch
+            bind st
+            bind name
+            bind sp, rigid-spine(current)
+
+        sift sift-target-172
+          case some
+            take reduced
+
+            case is-maximum(fuel, 0)
+              back current
+
+            save fuel, subtract(fuel, 1)
+
+            save current
+              force-with-dispatch
+                bind dispatch
+                bind st
+                bind val, reduced
+
+            turn next
+
+          case none
+            flex nothing, 0
+
+        case
+          or
+            is-equal(st.definition.has(name), false)
+            st.cofix.has(name)
+            is-opaque-definition(st, name)
+
+          halt
+
+        case is-maximum(fuel, 0)
+          back current
+
+        save fuel, subtract(fuel, 1)
+
+        save current
+          force-with-dispatch
+            bind dispatch
+            bind st
+            bind val
+              unfold-rigid
+                bind dispatch
+                bind st
+                bind name
+                bind sp, rigid-spine(current)
+
+      case none
+        halt
+
+  case is-above(fuel, 0)
+    sift cache-key
+      case some
+        take key
+
+        case is-minimum(st.whnf-cache-count, conversion-cache-limit())
+          save st.whnf-cache, make hash
+          save st.whnf-cache-count, 0
+
+        st.whnf-cache.set(key, current)
+
+        save st.whnf-cache-count, add(st.whnf-cache-count, 1)
+
+      case none
+        flex nothing, 0
+
+  back current
+
+# follow a flexible value to its solution, applying the recorded
+# spine, as far as it resolves
+task force-with-dispatch
+  take dispatch, like judge-dispatch
+  take st, like judge-state
+  take val, like kernel-value
+  like kernel-value
+
+  sift val
+    case flex
+      take id
+      take spine
+
+      case is-equal(st.meta-solution.has(id), false)
+        back val
+
+      flex result, st.meta-solution.get(id)
+
+      walk spine
+        take el
+
+        save result
+          replay
+            bind dispatch
+            bind st
+            bind result
+            bind el
+
+      back
+        force-with-dispatch
+          bind dispatch
+          bind st
+          bind val, result
+
+    miss back val
+
+task evaluate-in, mark private
+  take dispatch, like judge-dispatch
+  take st, like judge-state
+  take init-environment, like closure-environment
+  take init-trm, like kernel-term
+  like kernel-value
+
+  flex environment, init-environment
+  flex trm, init-trm
+  flex depth, st.eval-depth
+
+  case is-above(depth, 512)
+    save st.eval-steps, 0
+    save st.eval-depth, 0
+
+    # lint off L070 - kernel judging protocol prefix parsed by judge-call and elaboration
+    halt 'kernel-fault:evaluation step budget exceeded (recursion depth limit)'
+
+  save st.eval-depth, add(depth, 1)
+
+  walk case, true
+    tick-eval(st)
+
+    sift trm
+      case var
+        take index
+
+        save st.eval-depth, depth
+        back lookup-closure-environment(environment, index)
+
+      case meta
+        take id
+
+        flex sp, make list
+
+        flex flex
+          make kernel-value.flex
+            bind id
+            bind spine, sp
+
+        flex out
+          force-with-dispatch
+            bind dispatch
+            bind st
+            bind val, flex
+
+        save st.eval-depth, depth
+        back out
+
+      case const
+        take name
+
+        flex sp, make list
+        save st.eval-depth, depth
+
+        back
+          make kernel-value.rigid
+            bind identity, next-value-identity()
+            bind name
+            bind spine, sp
+
+      case type
+        take level
+
+        save st.eval-depth, depth
+        back v-type(level)
+
+      case prop
+        save st.eval-depth, depth
+        back v-prop()
+
+      case sort
+        take level
+
+        save st.eval-depth, depth
+        back v-sort(level)
+
+      case pi
+        take mult
+        take domain
+        take codomain
+
+        flex dom-val
+          evaluate-in
+            bind dispatch
+            bind st
+            bind init-environment, environment
+            bind init-trm, domain
+
+        save st.eval-depth, depth
+
+        back
+          make kernel-value.pi
+            bind mult
+            bind domain, dom-val
+            bind codomain, term-closure(environment, codomain)
+
+      case lam
+        take body
+
+        save st.eval-depth, depth
+        back v-lam(term-closure(environment, body))
+
+      case app
+        take fun
+        take arg
+
+        flex fn-val
+          force-with-dispatch
+            bind dispatch
+            bind st
+            bind val
+              evaluate-in
+                bind dispatch
+                bind st
+                bind init-environment, environment
+                bind init-trm, fun
+
+        flex arg-val
+          evaluate-in
+            bind dispatch
+            bind st
+            bind init-environment, environment
+            bind init-trm, arg
+
+        sift fn-val
+          case lam
+            take body
+
+            sift body
+              case term-closure
+                take environment, name closure-env
+                take body, name cl-body
+
+                tick-eval(st)
+
+                save environment, extend-closure-environment(closure-env, arg-val)
+                save trm, cl-body
+
+                turn next
+
+              miss
+                flex out
+                  apply-value-with-dispatch
+                    bind dispatch
+                    bind st
+                    bind given, fn-val
+                    bind x, arg-val
+
+                save st.eval-depth, depth
+                back out
+
+          miss
+            flex out
+              apply-value-with-dispatch
+                bind dispatch
+                bind st
+                bind given, fn-val
+                bind x, arg-val
+
+            save st.eval-depth, depth
+            back out
+
+      case ann
+        take term
+
+        save trm, term
+        turn next
+
+      case id
+        take type
+        take left
+        take right
+
+        flex out
+          id-value-with-dispatch dispatch
+            st
+            evaluate-in
+              bind dispatch
+              bind st
+              bind init-environment, environment
+              bind init-trm, type
+            evaluate-in
+              bind dispatch
+              bind st
+              bind init-environment, environment
+              bind init-trm, left
+            evaluate-in
+              bind dispatch
+              bind st
+              bind init-environment, environment
+              bind init-trm, right
+
+        save st.eval-depth, depth
+        back out
+
+      case refl
+        take type
+        take value
+
+        flex ty-val
+          evaluate-in
+            bind dispatch
+            bind st
+            bind init-environment, environment
+            bind init-trm, type
+
+        flex val-val
+          evaluate-in
+            bind dispatch
+            bind st
+            bind init-environment, environment
+            bind init-trm, value
+
+        save st.eval-depth, depth
+
+        back
+          make kernel-value.refl
+            bind type, ty-val
+            bind value, val-val
+
+      case j
+        take proof
+        take motive
+        take base
+
+        flex out
+          apply-j dispatch
+            st
+            evaluate-in
+              bind dispatch
+              bind st
+              bind init-environment, environment
+              bind init-trm, proof
+            evaluate-in
+              bind dispatch
+              bind st
+              bind init-environment, environment
+              bind init-trm, motive
+            evaluate-in
+              bind dispatch
+              bind st
+              bind init-environment, environment
+              bind init-trm, base
+
+        save st.eval-depth, depth
+        back out
+
+      case sigma
+        take mult
+        take domain
+        take codomain
+
+        flex dom-val
+          evaluate-in
+            bind dispatch
+            bind st
+            bind init-environment, environment
+            bind init-trm, domain
+
+        save st.eval-depth, depth
+
+        back
+          make kernel-value.sigma
+            bind mult
+            bind domain, dom-val
+            bind codomain, term-closure(environment, codomain)
+
+      case pair
+        take first
+        take second
+
+        flex first-val
+          evaluate-in
+            bind dispatch
+            bind st
+            bind init-environment, environment
+            bind init-trm, first
+
+        flex second-val
+          evaluate-in
+            bind dispatch
+            bind st
+            bind init-environment, environment
+            bind init-trm, second
+
+        save st.eval-depth, depth
+
+        back
+          make kernel-value.pair
+            bind identity, next-value-identity()
+            bind first, first-val
+            bind second, second-val
+
+      case fst
+        take pair
+
+        flex out
+          apply-fst-with-dispatch
+            bind dispatch
+            bind st
+            bind given
+              evaluate-in
+                bind dispatch
+                bind st
+                bind init-environment, environment
+                bind init-trm, pair
+
+        save st.eval-depth, depth
+        back out
+
+      case snd
+        take pair
+
+        flex out
+          apply-snd-with-dispatch
+            bind dispatch
+            bind st
+            bind given
+              evaluate-in
+                bind dispatch
+                bind st
+                bind init-environment, environment
+                bind init-trm, pair
+
+        save st.eval-depth, depth
+        back out
+
+      case self
+        take body
+
+        save st.eval-depth, depth
+
+        back
+          make kernel-value.self
+            bind body, term-closure(environment, body)
+
+  save st.eval-depth, depth
+  back v-prop()
+
+task evaluate-with-dispatch
+  take dispatch, like judge-dispatch
+  take st, like judge-state
+  take init-env, like list kernel-value
+  take init-trm, like kernel-term
+  like kernel-value
+
+  back
+    evaluate-in
+      bind dispatch
+      bind st
+      bind init-environment, closure-environment-from-list(init-env)
+      bind init-trm
+
+# infer the universe sort of a semantic type value when
+# determinable from universes and `st/globals` (returns `none`
+# for unknown neutral variables)
+task infer-value-sort-at, mark private
+  take dispatch, like judge-dispatch
+  take st, like judge-state
+  take val, like kernel-value
+  take depth, like number
+  like maybe kernel-value
+
+  case is-minimum(depth, 16)
+    back make none
+
+  flex forced
+    force-with-dispatch
+      bind dispatch
+      bind st
+      bind val
+
+  sift forced
+    case prop
+      back
+        make some
+          bind value, v-type(lit-level(0))
+
+    case type
+      take lev
+
+      back
+        make some
+          bind value, v-type(succ-level(lev))
+
+    case sort
+      take lev
+
+      back
+        make some
+          bind value, v-type(lev)
+
+    case rigid
+      take name
+      take spine
+
+      case st.prop-types.has(name)
+        back
+          make some
+            bind value, v-prop()
+
+      case st.globals.has(name)
+        flex cur
+          force-with-dispatch
+            bind dispatch
+            bind st
+            bind val, st.globals.get(name)
+
+        flex valid, true
+
+        walk spine
+          take el
+
+          sift el
+            case app
+              take arg
+
+              sift cur
+                case pi
+                  take codomain
+
+                  save cur
+                    force-with-dispatch
+                      bind dispatch
+                      bind st
+                      bind val
+                        close-over-with-dispatch
+                          bind dispatch
+                          bind st
+                          bind cl, codomain
+                          bind x, arg
+
+                miss save valid, false
+
+            miss save valid, false
+
+        case and(valid, is-sort-value(cur))
+          back
+            make some
+              bind value, cur
+
+      back make none
+
+    case pi
+      take domain
+      take codomain
+
+      flex cod-val
+        close-over-with-dispatch
+          bind dispatch
+          bind st
+          bind cl, codomain
+          bind x, neutral-var(add(100000, depth))
+
+      flex cod-sort
+        infer-value-sort-at
+          bind dispatch
+          bind st
+          bind val, cod-val
+          bind depth, add(depth, 1)
+
+      sift cod-sort
+        case some
+          take cs
+
+          case is-equal(kind-of(cs), 'prop')
+            back
+              make some
+                bind value, v-prop()
+
+          flex dom-sort
+            infer-value-sort-at
+              bind dispatch
+              bind st
+              bind val, domain
+              bind depth, add(depth, 1)
+
+          sift dom-sort
+            case some
+              take ds
+
+              back
+                make some
+                  bind value, pi-sort(ds, cs)
+
+            case none
+              back make none
+
+        case none
+          back make none
+
+    case sigma
+      take domain
+      take codomain
+
+      flex dom-sort
+        infer-value-sort-at
+          bind dispatch
+          bind st
+          bind val, domain
+          bind depth, add(depth, 1)
+
+      flex cod-val
+        close-over-with-dispatch
+          bind dispatch
+          bind st
+          bind cl, codomain
+          bind x, neutral-var(add(100000, depth))
+
+      flex cod-sort
+        infer-value-sort-at
+          bind dispatch
+          bind st
+          bind val, cod-val
+          bind depth, add(depth, 1)
+
+      sift dom-sort
+        case some
+          take ds
+
+          sift cod-sort
+            case some
+              take cs
+
+              back
+                make some
+                  bind value, sigma-sort(ds, cs)
+
+            case none
+              back make none
+
+        case none
+          back make none
+
+    case id
+      take type, name id-type
+
+      back
+        infer-value-sort-at
+          bind dispatch
+          bind st
+          bind val, id-type
+          bind depth, add(depth, 1)
+
+    miss back make none
+
+task infer-value-sort
+  take dispatch, like judge-dispatch
+  take st, like judge-state
+  take val, like kernel-value
+  like maybe kernel-value
+
+  fork
+    mark unsafe
+    back
+      infer-value-sort-at
+        bind dispatch
+        bind st
+        bind val
+        bind depth, 0
+
+  halt take
+    take problem
+
+    back make none
+
+  back make none
+
+# strict non-halting common sort for observational equality
+# domains (never bridges Prop and Type)
+task safe-common-sort
+  take sort-a, like kernel-value
+  take sort-b, like kernel-value
+  like maybe kernel-value
+
+  flex ka, kind-of(sort-a)
+  flex kb, kind-of(sort-b)
+
+  case and(is-equal(ka, 'prop'), is-equal(kb, 'prop'))
+    back
+      make some
+        bind value, v-prop()
+
+  case and(is-equal(ka, 'type'), is-equal(kb, 'type'))
+    back
+      make some
+        bind value, v-type(max-level(level-of(sort-a), level-of(sort-b)))
+
+  case
+    and
+      is-equal(ka, 'sort')
+      is-equal(kb, 'sort')
+      eq-level(level-of(sort-a), level-of(sort-b))
+
+    back
+      make some
+        bind value, sort-a
+
+  flex la, sort-level(sort-a)
+  flex lb, sort-level(sort-b)
+
+  case and(is-positive-level(la), is-positive-level(lb))
+    back
+      make some
+        bind value, v-sort(max-level(la, lb))
+
+  back make none
+
+# resolve the sort for `Id` over Pi/Sigma domains without
+# blindly propagating `Prop` (for impredicative Prop Pis) or
+# `Type k` (for Prop domains)
+task resolve-domain-sort
+  take dispatch, like judge-dispatch
+  take st, like judge-state
+  take outer-sort, like kernel-value
+  take left-domain, like kernel-value
+  take right-domain, like kernel-value
+  take is-sigma, like boolean
+  like maybe kernel-value
+
+  flex left-sort
+    infer-value-sort
+      bind dispatch
+      bind st
+      bind val, left-domain
+
+  flex right-sort
+    infer-value-sort
+      bind dispatch
+      bind st
+      bind val, right-domain
+
+  sift left-sort
+    case some
+      take s1
+
+      sift right-sort
+        case some
+          take s2
+          back safe-common-sort(s1, s2)
+
+        case none
+          case
+            is-equal
+              kind-of
+                force-with-dispatch
+                  bind dispatch
+                  bind st
+                  bind val, right-domain
+              'flex'
+
+            back
+              make some
+                bind value, s1
+
+          back make none
+
+    case none
+      sift right-sort
+        case some
+          take s2
+
+          case
+            is-equal
+              kind-of
+                force-with-dispatch
+                  bind dispatch
+                  bind st
+                  bind val, left-domain
+              'flex'
+
+            back
+              make some
+                bind value, s2
+
+          back make none
+
+        case none
+          case is-equal(kind-of(outer-sort), 'prop')
+            case is-sigma
+              back
+                make some
+                  bind value, v-prop()
+
+            back make none
+
+          back make none
+
+task v-identity-lambda, mark private
+  like kernel-value
+
+  firm id-closure, make kernel-closure.identity-lambda
+  back v-lam(id-closure)
+
+task peel-app-spine-values
+  take spine, like list kernel-elim
+  like maybe list(kernel-value)
+
+  flex values, make list
+
+  walk spine
+    take frame
+
+    sift frame
+      case app
+        take arg
+        values.push(arg)
+      miss back make none
+
+  back make some, values
+
+task inductive-refl-tail, mark private
+  take dispatch, like judge-dispatch
+  take st, like judge-state
+  take telescope, like kernel-value
+  take arguments, like list kernel-value
+  take start-index, like number
+  like maybe kernel-value
+
+  flex cursor
+    whnf-with-dispatch
+      bind dispatch
+      bind st
+      bind val, telescope
+
+  flex index, start-index
+  flex proofs, make list
+
+  walk case, is-below(index, arguments.length)
+    sift cursor
+      case pi
+        take domain
+        take codomain
+
+        firm argument, get(arguments, index)
+
+        firm proof-entry
+          make kernel-value.refl
+            bind type, domain
+            bind value, argument
+
+        proofs.push(proof-entry)
+
+        save cursor
+          whnf-with-dispatch
+            bind dispatch
+            bind st
+            bind val
+              close-over-with-dispatch
+                bind dispatch
+                bind st
+                bind cl, codomain
+                bind x, argument
+
+      miss back make none
+
+    save index, add(index, 1)
+
+  case is-equal(proofs.length, 0)
+    back make none
+
+  flex combined, get(proofs, subtract(proofs.length, 1))
+  flex back-index, subtract(proofs.length, 2)
+
+  walk case, is-minimum(back-index, 0)
+    save combined
+      make kernel-value.pair
+        bind identity, next-value-identity()
+        bind first, get(proofs, back-index)
+        bind second, combined
+
+    save back-index, subtract(back-index, 1)
+
+  back make some, combined
+
+task apply-fst-with-dispatch
+  take dispatch, like judge-dispatch
+  take st, like judge-state
+  take given, like kernel-value
+  like kernel-value
+
+  flex val
+    force-with-dispatch
+      bind dispatch
+      bind st
+      bind val, given
+
+  sift val
+    case pair
+      take first
+      back first
+
+    case refl
+      take type
+      take value
+
+      flex ty-f
+        force-with-dispatch
+          bind dispatch
+          bind st
+          bind val, type
+
+      sift ty-f
+        case sigma
+          take domain
+
+          back
+            make kernel-value.refl
+              bind type, domain
+              bind value
+                apply-fst-with-dispatch
+                  bind dispatch
+                  bind st
+                  bind given, value
+
+        miss
+          case is-sort-value(ty-f)
+            flex inner
+              whnf-with-dispatch
+                bind dispatch
+                bind st
+                bind val, value
+
+            sift inner
+              case pi
+                take domain
+
+                firm sift-target-811
+                  resolve-domain-sort
+                    bind dispatch
+                    bind st
+                    bind outer-sort, ty-f
+                    bind left-domain, domain
+                    bind right-domain, domain
+                    bind is-sigma, false
+
+                sift sift-target-811
+                  case some
+                    take dom-sort
+
+                    back
+                      make kernel-value.refl
+                        bind type, dom-sort
+                        bind value, domain
+
+                  case none
+                    # lint off L070 - kernel judging protocol prefix parsed by judge-call and elaboration
+                    halt 'kernel-fault:fst of a non-pair'
+
+              case sigma
+                take domain
+
+                firm sift-target-826
+                  resolve-domain-sort
+                    bind dispatch
+                    bind st
+                    bind outer-sort, ty-f
+                    bind left-domain, domain
+                    bind right-domain, domain
+                    bind is-sigma, true
+
+                sift sift-target-826
+                  case some
+                    take dom-sort
+
+                    back
+                      make kernel-value.refl
+                        bind type, dom-sort
+                        bind value, domain
+
+                  case none
+                    # lint off L070 - kernel judging protocol prefix parsed by judge-call and elaboration
+                    halt 'kernel-fault:fst of a non-pair'
+
+              case rigid
+                take name, name inductive-name
+                take spine, name inductive-spine
+
+                case
+                  and
+                    is-unequal(kind-of(ty-f), 'prop')
+                    st.inductives.has(inductive-name)
+                    st.globals.has(inductive-name)
+
+                  firm registered, st.inductives.get(inductive-name)
+                  firm total-arity, add(registered.param-count, registered.index-count)
+
+                  case
+                    and
+                      not(registered.is-prop)
+                      is-minimum(total-arity, 2)
+                      is-equal(inductive-spine.length, total-arity)
+
+                    sift peel-app-spine-values(inductive-spine)
+                      case some
+                        take arguments
+
+                        firm sift-target-860
+                          whnf-with-dispatch
+                            bind dispatch
+                            bind st
+                            bind val, st.globals.get(inductive-name)
+
+                        sift sift-target-860
+                          case pi
+                            take domain
+
+                            back
+                              make kernel-value.refl
+                                bind type, domain
+                                bind value, get(arguments, 0)
+
+                          miss flex skip-inductive-fst, 0
+
+                      case none
+                        flex skip-inductive-fst, 0
+
+                case is-equal(kind-of(ty-f), 'prop')
+                  back v-identity-lambda()
+
+                # lint off L070 - kernel judging protocol prefix parsed by judge-call and elaboration
+                halt 'kernel-fault:fst of a non-pair'
+
+              miss
+                case is-equal(kind-of(ty-f), 'prop')
+                  back v-identity-lambda()
+
+                # lint off L070 - kernel judging protocol prefix parsed by judge-call and elaboration
+                halt 'kernel-fault:fst of a non-pair'
+
+          # lint off L070 - kernel judging protocol prefix parsed by judge-call and elaboration
+          halt 'kernel-fault:fst of a non-pair'
+
+    miss
+      sift extend-stuck(val, e-fst())
+        case some
+          take stuck
+          back stuck
+        case none
+          # lint off L070 - kernel judging protocol prefix parsed by judge-call and elaboration
+          halt 'kernel-fault:fst of a non-pair'
+
+  # lint off L070 - kernel judging protocol prefix parsed by judge-call and elaboration
+  halt 'kernel-fault:fst of a non-pair'
+
+task apply-snd-with-dispatch
+  take dispatch, like judge-dispatch
+  take st, like judge-state
+  take given, like kernel-value
+  like kernel-value
+
+  flex val
+    force-with-dispatch
+      bind dispatch
+      bind st
+      bind val, given
+
+  sift val
+    case pair
+      take second
+      back second
+
+    case refl
+      take type
+      take value
+
+      flex ty-f
+        force-with-dispatch
+          bind dispatch
+          bind st
+          bind val, type
+
+      sift ty-f
+        case sigma
+          take codomain
+
+          back
+            make kernel-value.refl
+              bind type
+                close-over-with-dispatch
+                  bind dispatch
+                  bind st
+                  bind cl, codomain
+                  bind x
+                    apply-fst-with-dispatch
+                      bind dispatch
+                      bind st
+                      bind given, value
+              bind value
+                apply-snd-with-dispatch
+                  bind dispatch
+                  bind st
+                  bind given, value
+
+        miss
+          case is-sort-value(ty-f)
+            flex inner
+              whnf-with-dispatch
+                bind dispatch
+                bind st
+                bind val, value
+
+            sift inner
+              case pi
+                take codomain
+
+                flex cl
+                  make kernel-closure.refl-type-cod
+                    bind univ, ty-f
+                    bind codomain
+
+                back v-lam(cl)
+
+              case sigma
+                take codomain
+
+                flex cl
+                  make kernel-closure.refl-type-cod
+                    bind univ, ty-f
+                    bind codomain
+
+                back v-lam(cl)
+
+              case rigid
+                take name, name inductive-name
+                take spine, name inductive-spine
+
+                case
+                  and
+                    is-unequal(kind-of(ty-f), 'prop')
+                    st.inductives.has(inductive-name)
+                    st.globals.has(inductive-name)
+
+                  firm registered, st.inductives.get(inductive-name)
+                  firm total-arity, add(registered.param-count, registered.index-count)
+
+                  case
+                    and
+                      not(registered.is-prop)
+                      is-minimum(total-arity, 2)
+                      is-equal(inductive-spine.length, total-arity)
+
+                    sift peel-app-spine-values(inductive-spine)
+                      case some
+                        take arguments
+
+                        firm sift-target-972
+                          whnf-with-dispatch
+                            bind dispatch
+                            bind st
+                            bind val, st.globals.get(inductive-name)
+
+                        sift sift-target-972
+                          case pi
+                            take codomain
+
+                            firm next-telescope
+                              close-over-with-dispatch
+                                bind dispatch
+                                bind st
+                                bind cl, codomain
+                                bind x, get(arguments, 0)
+
+                            sift
+                              inductive-refl-tail dispatch
+                                st
+                                next-telescope
+                                arguments
+                                1
+
+                              case some
+                                take tail-proof
+                                back tail-proof
+                              case none
+                                flex skip-inductive-snd, 0
+
+                          miss flex skip-inductive-snd, 0
+
+                      case none
+                        flex skip-inductive-snd, 0
+
+                case is-equal(kind-of(ty-f), 'prop')
+                  back v-identity-lambda()
+
+                # lint off L070 - kernel judging protocol prefix parsed by judge-call and elaboration
+                halt 'kernel-fault:snd of a non-pair'
+
+              miss
+                case is-equal(kind-of(ty-f), 'prop')
+                  back v-identity-lambda()
+
+                # lint off L070 - kernel judging protocol prefix parsed by judge-call and elaboration
+                halt 'kernel-fault:snd of a non-pair'
+
+          # lint off L070 - kernel judging protocol prefix parsed by judge-call and elaboration
+          halt 'kernel-fault:snd of a non-pair'
+
+    miss
+      sift extend-stuck(val, e-snd())
+        case some
+          take stuck
+          back stuck
+        case none
+          # lint off L070 - kernel judging protocol prefix parsed by judge-call and elaboration
+          halt 'kernel-fault:snd of a non-pair'
+
+  # lint off L070 - kernel judging protocol prefix parsed by judge-call and elaboration
+  halt 'kernel-fault:snd of a non-pair'
+
+# does the term reference the variable bound `depth` binders
+# outward
+task uses-var, mark private
+  take trm, like kernel-term
+  take depth, like number
+  like boolean
+
+  sift trm
+    case var
+      take index
+      back is-equal(index, depth)
+
+    case pi
+      take domain
+      take codomain
+
+      back
+        or
+          uses-var(domain, depth)
+          uses-var(codomain, add(depth, 1))
+
+    case sigma
+      take domain
+      take codomain
+
+      back
+        or
+          uses-var(domain, depth)
+          uses-var(codomain, add(depth, 1))
+
+    case lam
+      take body
+      back uses-var(body, add(depth, 1))
+    case self
+      take body
+      back uses-var(body, add(depth, 1))
+
+    case app
+      take fun
+      take arg
+      back or(uses-var(fun, depth), uses-var(arg, depth))
+
+    case pair
+      take first
+      take second
+
+      back
+        or
+          uses-var(first, depth)
+          uses-var(second, depth)
+
+    case fst
+      take pair
+      back uses-var(pair, depth)
+    case snd
+      take pair
+      back uses-var(pair, depth)
+
+    case ann
+      take term
+      take type
+      back or(uses-var(term, depth), uses-var(type, depth))
+
+    case id
+      take type
+      take left
+      take right
+
+      back
+        or
+          uses-var(type, depth)
+          uses-var(left, depth)
+          uses-var(right, depth)
+
+    case refl
+      take type
+      take value
+      back or(uses-var(type, depth), uses-var(value, depth))
+
+    case j
+      take proof
+      take motive
+      take base
+
+      back
+        or
+          uses-var(proof, depth)
+          uses-var(motive, depth)
+          uses-var(base, depth)
+
+    miss back false
+
+# a codomain depends on its argument unless it is a closed term
+# body that never mentions the bound variable
+task depends-on-argument, mark private
+  take cl, like kernel-closure
+  like boolean
+
+  sift cl
+    case term-closure
+      take body
+      back uses-var(body, 0)
+    case const-value
+      back false
+    miss back true
+
+task is-pure-constant-level, mark private
+  take target-level, like level
+  like boolean
+
+  back
+    and
+      is-equal(target-level.vars.keys().length, 0)
+      is-equal(imaxes-of(target-level).length, 0)
+
+task levels-provably-distinct, mark private
+  take left-level, like level
+  take right-level, like level
+  like boolean
+
+  case
+    and
+      is-zero-level(left-level)
+      is-positive-level(right-level)
+
+    back true
+
+  case
+    and
+      is-positive-level(left-level)
+      is-zero-level(right-level)
+
+    back true
+
+  case
+    and
+      is-pure-constant-level(left-level)
+      is-pure-constant-level(right-level)
+
+    back is-unequal(left-level.constant, right-level.constant)
+
+  back false
+
+task is-type-universe, mark private
+  take sort-value, like kernel-value
+  like boolean
+
+  sift sort-value
+    case type
+      back true
+    case sort
+      take level
+      back is-positive-level(level)
+    miss back false
+
+task obs-true-type, mark private
+  take univ, like kernel-value
+  take left-type, like kernel-value
+  take right-type, like kernel-value
+  like kernel-value
+
+  firm body-closure
+    make kernel-closure.id-type-true
+      bind univ
+      bind left-type
+      bind right-type
+
+  back
+    make kernel-value.pi
+      bind mult, mult-many()
+      bind domain, v-prop()
+      bind codomain, body-closure
+
+task obs-false-type, mark private
+  take univ, like kernel-value
+  take left-type, like kernel-value
+  take right-type, like kernel-value
+  like kernel-value
+
+  firm body-closure
+    make kernel-closure.id-type-false
+      bind univ
+      bind left-type
+      bind right-type
+
+  back
+    make kernel-value.pi
+      bind mult, mult-many()
+      bind domain, v-prop()
+      bind codomain, body-closure
+
+task inductive-id-chain, mark private
+  take dispatch, like judge-dispatch
+  take st, like judge-state
+  take univ, like kernel-value
+  take ind-left, like kernel-value
+  take ind-right, like kernel-value
+  take left-telescope, like kernel-value
+  take right-telescope, like kernel-value
+  take left-arguments, like list kernel-value
+  take right-arguments, like list kernel-value
+  take argument-index, like number
+  like maybe kernel-value
+
+  firm sift-target-1223
+    whnf-with-dispatch
+      bind dispatch
+      bind st
+      bind val, left-telescope
+
+  sift sift-target-1223
+    case pi
+      take domain, name left-domain
+      take codomain, name left-codomain
+
+      firm sift-target-1228
+        whnf-with-dispatch
+          bind dispatch
+          bind st
+          bind val, right-telescope
+
+      sift sift-target-1228
+        case pi
+          take domain, name right-domain
+          take codomain, name right-codomain
+
+          case
+            and
+              is-above(argument-index, 0)
+              not
+                dispatch-same-concrete-type
+                  bind dispatch
+                  bind st
+                  bind a
+                    whnf-with-dispatch
+                      bind dispatch
+                      bind st
+                      bind val, left-domain
+                  bind b
+                    whnf-with-dispatch
+                      bind dispatch
+                      bind st
+                      bind val, right-domain
+
+            back make none
+
+          firm left-argument, get(left-arguments, argument-index)
+          firm right-argument, get(right-arguments, argument-index)
+
+          firm head-equality
+            id-value-with-dispatch
+              bind dispatch
+              bind st
+              bind ty, left-domain
+              bind left-value, left-argument
+              bind right-value, right-argument
+
+          case is-equal(add(argument-index, 1), left-arguments.length)
+            back make some, head-equality
+
+          firm tail-closure
+            make kernel-closure.id-type-inductive-rest
+              bind univ
+              bind ind-left
+              bind ind-right
+              bind left-telescope
+                close-over-with-dispatch
+                  bind dispatch
+                  bind st
+                  bind cl, left-codomain
+                  bind x, left-argument
+              bind right-telescope
+                close-over-with-dispatch
+                  bind dispatch
+                  bind st
+                  bind cl, right-codomain
+                  bind x, right-argument
+              bind left-arguments
+              bind right-arguments
+              bind argument-index, add(argument-index, 1)
+
+          firm wrapped-sigma
+            make kernel-value.sigma
+              bind mult, mult-many()
+              bind domain, head-equality
+              bind codomain, tail-closure
+
+          back make some, wrapped-sigma
+
+        miss back make none
+
+    miss back make none
+
+# the observational identity, which makes extensionality
+# COMPUTE:
+#
+# - Id ((a:S) -> T a) f g        ==  (a:S) -> Id (T a) (f a) (g a)
+# - Id ((x:A) * B) p q           ==  (Id A p.1 q.1) * (Id B p.2 q.2)
+# - Id U (Pi x:A1.B1) (Pi y:A2.B2) == (eA : Id U A2 A1) * ((a2:A2) -> Id U (B1 (cast A2 A1 eA a2)) (B2 a2))
+# - Id U (Sigma x:A1.B1) (Sigma y:A2.B2) == (eA : Id U A1 A2) * ((a1:A1) -> Id U (B1 a1) (B2 (cast A1 A2 eA a1)))
+# - Id U S1 S2 (sorts)           ==  True (equal levels) / False (provably distinct concrete levels)
+# - Id (Type l) (Ind a..) (Ind b..) == nested component equalities (same inductive) / False (distinct inductives)
+# - Id Prop P Q                  ==  (P -> Q) * (Q -> P) (propositional extensionality)
+task id-value-with-dispatch
+  take dispatch, like judge-dispatch
+  take st, like judge-state
+  take ty, like kernel-value
+  take left-value, like kernel-value
+  take right-value, like kernel-value
+  like kernel-value
+
+  flex forced-ty
+    force-with-dispatch
+      bind dispatch
+      bind st
+      bind val, ty
+
+  case is-sort-value(forced-ty)
+    flex lhs-w
+      whnf-with-dispatch
+        bind dispatch
+        bind st
+        bind val, left-value
+
+    flex rhs-w
+      whnf-with-dispatch
+        bind dispatch
+        bind st
+        bind val, right-value
+
+    # propositional extensionality MUST run before
+    # Pi/Sigma/inductive injectivity so equality in Prop is
+    # always bi-implication (or neutral when stuck on a
+    # metavariable) and never exposes Pi domain injectivity
+    case is-equal(kind-of(forced-ty), 'prop')
+      case
+        and
+          is-unequal(kind-of(lhs-w), 'flex')
+          is-unequal(kind-of(rhs-w), 'flex')
+
+        firm forward-codomain
+          make kernel-closure.const-value
+            bind target, rhs-w
+
+        firm forward-type
+          make kernel-value.pi
+            bind mult, mult-many()
+            bind domain, lhs-w
+            bind codomain, forward-codomain
+
+        firm backward-closure
+          make kernel-closure.id-prop-equiv
+            bind prop-left, lhs-w
+            bind prop-right, rhs-w
+
+        back
+          make kernel-value.sigma
+            bind mult, mult-many()
+            bind domain, forward-type
+            bind codomain, backward-closure
+
+      back
+        make kernel-value.id
+          bind type, forced-ty
+          bind left, left-value
+          bind right, right-value
+
+    # Pi/Sigma structural injectivity applies strictly in Type
+    # universes (never Prop or polymorphic Sort u that could be
+    # Prop)
+    case is-type-universe(forced-ty)
+      sift lhs-w
+        case pi
+          take mult, name m1
+          take domain, name a1
+          take codomain, name b1
+
+          sift rhs-w
+            case pi
+              take mult, name m2
+              take domain, name a2
+              take codomain, name b2
+
+              case is-equal(m1, m2)
+                firm sift-target-1344
+                  resolve-domain-sort
+                    bind dispatch
+                    bind st
+                    bind outer-sort, forced-ty
+                    bind left-domain, a1
+                    bind right-domain, a2
+                    bind is-sigma, false
+
+                sift sift-target-1344
+                  case some
+                    take dom-sort
+
+                    flex dom-id
+                      id-value-with-dispatch
+                        bind dispatch
+                        bind st
+                        bind ty, dom-sort
+                        bind left-value, a2
+                        bind right-value, a1
+
+                    flex cod-cl
+                      make kernel-closure.id-type-pi-cod
+                        bind univ, forced-ty
+                        bind pi-left, lhs-w
+                        bind pi-right, rhs-w
+                        bind dom-left, a1
+                        bind dom-right, a2
+                        bind cod-left, b1
+                        bind cod-right, b2
+
+                    back
+                      make kernel-value.sigma
+                        bind mult, mult-many()
+                        bind domain, dom-id
+                        bind codomain, cod-cl
+
+                  case none
+                    flex nothing, 0
+
+            miss flex nothing, 0
+
+        case sigma
+          take mult, name m1
+          take domain, name a1
+          take codomain, name b1
+
+          sift rhs-w
+            case sigma
+              take mult, name m2
+              take domain, name a2
+              take codomain, name b2
+
+              case is-equal(m1, m2)
+                firm sift-target-1381
+                  resolve-domain-sort
+                    bind dispatch
+                    bind st
+                    bind outer-sort, forced-ty
+                    bind left-domain, a1
+                    bind right-domain, a2
+                    bind is-sigma, true
+
+                sift sift-target-1381
+                  case some
+                    take dom-sort
+
+                    flex dom-id
+                      id-value-with-dispatch
+                        bind dispatch
+                        bind st
+                        bind ty, dom-sort
+                        bind left-value, a1
+                        bind right-value, a2
+
+                    flex cod-cl
+                      make kernel-closure.id-type-sigma-cod
+                        bind univ, forced-ty
+                        bind sig-left, lhs-w
+                        bind sig-right, rhs-w
+                        bind dom-left, a1
+                        bind dom-right, a2
+                        bind cod-left, b1
+                        bind cod-right, b2
+
+                    back
+                      make kernel-value.sigma
+                        bind mult, mult-many()
+                        bind domain, dom-id
+                        bind codomain, cod-cl
+
+                  case none
+                    flex nothing, 0
+
+            miss flex nothing, 0
+
+        miss flex nothing, 0
+
+    # sort/universe observational equality: equal levels reduce
+    # to True, provably distinct concrete levels reduce to False
+    case and(is-sort-value(lhs-w), is-sort-value(rhs-w))
+      firm left-level, sort-level(lhs-w)
+      firm right-level, sort-level(rhs-w)
+
+      case eq-level(left-level, right-level)
+        back
+          obs-true-type
+            bind univ, forced-ty
+            bind left-type, lhs-w
+            bind right-type, rhs-w
+
+      case levels-provably-distinct(left-level, right-level)
+        back
+          obs-false-type
+            bind univ, forced-ty
+            bind left-type, lhs-w
+            bind right-type, rhs-w
+
+    # inductive family observational equality in Type universes
+    case is-type-universe(forced-ty)
+      sift lhs-w
+        case rigid
+          take name, name left-name
+          take spine, name left-spine
+
+          sift rhs-w
+            case rigid
+              take name, name right-name
+              take spine, name right-spine
+
+              case
+                and
+                  st.inductives.has(left-name)
+                  st.inductives.has(right-name)
+                  not(st.definition.has(left-name))
+                  not(st.definition.has(right-name))
+
+                firm left-reg, st.inductives.get(left-name)
+                firm right-reg, st.inductives.get(right-name)
+
+                case
+                  and
+                    not(left-reg.is-prop)
+                    not(right-reg.is-prop)
+
+                  case is-unequal(left-name, right-name)
+                    back
+                      obs-false-type
+                        bind univ, forced-ty
+                        bind left-type, lhs-w
+                        bind right-type, rhs-w
+
+                  firm expected-arity, add(left-reg.param-count, left-reg.index-count)
+
+                  case
+                    and
+                      is-equal(left-spine.length, expected-arity)
+                      is-equal(right-spine.length, expected-arity)
+
+                    case is-equal(expected-arity, 0)
+                      back
+                        obs-true-type
+                          bind univ, forced-ty
+                          bind left-type, lhs-w
+                          bind right-type, rhs-w
+
+                    case st.globals.has(left-name)
+                      sift peel-app-spine-values(left-spine)
+                        case some
+                          take left-arguments
+
+                          sift peel-app-spine-values(right-spine)
+                            case some
+                              take right-arguments
+
+                              firm former-type, st.globals.get(left-name)
+
+                              sift
+                                inductive-id-chain dispatch
+                                  st
+                                  forced-ty
+                                  lhs-w
+                                  rhs-w
+                                  former-type
+                                  former-type
+                                  left-arguments
+                                  right-arguments
+                                  0
+
+                                case some
+                                  take chain
+                                  back chain
+                                case none
+                                  flex skip-inductive-chain, 0
+
+                            case none
+                              flex skip-inductive-chain, 0
+
+                        case none
+                          flex skip-inductive-chain, 0
+
+            miss flex skip-inductive-rhs, 0
+
+        miss flex skip-inductive-lhs, 0
+
+    back
+      make kernel-value.id
+        bind type, forced-ty
+        bind left, left-value
+        bind right, right-value
+
+  sift forced-ty
+    case pi
+      take mult
+      take domain
+      take codomain
+
+      flex pointwise
+        make kernel-closure.id-pi
+          bind codomain
+          bind left, left-value
+          bind right, right-value
+
+      back
+        make kernel-value.pi
+          bind mult
+          bind domain
+          bind codomain, pointwise
+
+    case sigma
+      take domain
+      take codomain
+
+      flex first-left
+        apply-fst-with-dispatch
+          bind dispatch
+          bind st
+          bind given, left-value
+
+      flex first-right
+        apply-fst-with-dispatch
+          bind dispatch
+          bind st
+          bind given, right-value
+
+      flex first-id
+        id-value-with-dispatch
+          bind dispatch
+          bind st
+          bind ty, domain
+          bind left-value, first-left
+          bind right-value, first-right
+
+      case is-equal(depends-on-argument(codomain), false)
+        flex second-type
+          close-over-with-dispatch
+            bind dispatch
+            bind st
+            bind cl, codomain
+            bind x, first-left
+
+        flex second
+          make kernel-closure.id-pair-second
+            bind sigma-type, forced-ty
+            bind second-type
+            bind left, left-value
+            bind right, right-value
+
+        back
+          make kernel-value.sigma
+            bind mult, mult-many()
+            bind domain, first-id
+            bind codomain, second
+
+      flex second-type-at-right
+        close-over-with-dispatch
+          bind dispatch
+          bind st
+          bind cl, codomain
+          bind x, first-right
+
+      flex second-left
+        apply-snd-with-dispatch
+          bind dispatch
+          bind st
+          bind given, left-value
+
+      flex second-right
+        apply-snd-with-dispatch
+          bind dispatch
+          bind st
+          bind given, right-value
+
+      flex outer
+        make kernel-closure.motive-outer
+          bind codomain
+
+      flex motive, v-lam(outer)
+
+      flex second
+        make kernel-closure.id-sigma-second
+          bind sigma-type, forced-ty
+          bind second-type, second-type-at-right
+          bind motive
+          bind left, left-value
+          bind right, right-value
+          bind second-left
+          bind second-right
+
+      back
+        make kernel-value.sigma
+          bind mult, mult-many()
+          bind domain, first-id
+          bind codomain, second
+
+    miss
+      back
+        make kernel-value.id
+          bind type, forced-ty
+          bind left, left-value
+          bind right, right-value
+
+# a closure applied to a value: a term closure evaluated in its
+# environment extended by the value, and a native one's function
+# run on what it captured
+task close-over-with-dispatch
+  take dispatch, like judge-dispatch
+  take st, like judge-state
+  take cl, like kernel-closure
+  take x, like kernel-value
+  like kernel-value
+
+  sift cl
+    case term-closure
+      take environment
+      take body
+
+      back
+        evaluate-in
+          bind dispatch
+          bind st
+          bind init-environment, extend-closure-environment(environment, x)
+          bind init-trm, body
+
+    case id-pi
+      take codomain
+      take left
+      take right
+
+      back
+        id-value-with-dispatch dispatch
+          st
+          close-over-with-dispatch
+            bind dispatch
+            bind st
+            bind cl, codomain
+            bind x
+          apply-value-with-dispatch
+            bind dispatch
+            bind st
+            bind given, left
+            bind x
+          apply-value-with-dispatch
+            bind dispatch
+            bind st
+            bind given, right
+            bind x
+
+    case id-pair-second
+      take second-type
+      take left
+      take right
+
+      back
+        id-value-with-dispatch
+          bind dispatch
+          bind st
+          bind ty, second-type
+          bind left-value
+            apply-snd-with-dispatch
+              bind dispatch
+              bind st
+              bind given, left
+          bind right-value
+            apply-snd-with-dispatch
+              bind dispatch
+              bind st
+              bind given, right
+
+    case motive-outer
+      take codomain
+
+      flex inner
+        make kernel-closure.motive-inner
+          bind codomain
+          bind y, x
+
+      back v-lam(inner)
+
+    case motive-inner
+      take codomain
+      take y
+
+      back
+        close-over-with-dispatch
+          bind dispatch
+          bind st
+          bind cl, codomain
+          bind x, y
+
+    case id-sigma-second
+      take second-type
+      take motive
+      take second-left
+      take second-right
+
+      back
+        id-value-with-dispatch
+          bind dispatch
+          bind st
+          bind ty, second-type
+          bind left-value
+            apply-j
+              bind dispatch
+              bind st
+              bind given, x
+              bind motive
+              bind base, second-left
+          bind right-value, second-right
+
+    case id-type-pi-cod
+      take univ
+      take dom-left
+      take dom-right
+      take cod-left
+      take cod-right
+
+      flex pw
+        make kernel-closure.id-type-pi-pointwise
+          bind univ
+          bind dom-left
+          bind dom-right
+          bind cod-left
+          bind cod-right
+          bind eq-dom, x
+
+      back
+        make kernel-value.pi
+          bind mult, mult-many()
+          bind domain, dom-right
+          bind codomain, pw
+
+    case id-type-pi-pointwise
+      take univ
+      take dom-left
+      take dom-right
+      take cod-left
+      take cod-right
+      take eq-dom
+
+      flex a1
+        dispatch-apply-cast
+          bind dispatch
+          bind st
+          bind from-type, dom-right
+          bind to-type, dom-left
+          bind proof, eq-dom
+          bind val, x
+
+      back
+        id-value-with-dispatch
+          bind dispatch
+          bind st
+          bind ty, univ
+          bind left-value
+            close-over-with-dispatch
+              bind dispatch
+              bind st
+              bind cl, cod-left
+              bind x, a1
+          bind right-value
+            close-over-with-dispatch
+              bind dispatch
+              bind st
+              bind cl, cod-right
+              bind x
+
+    case id-type-sigma-cod
+      take univ
+      take dom-left
+      take dom-right
+      take cod-left
+      take cod-right
+
+      flex pw
+        make kernel-closure.id-type-sigma-pointwise
+          bind univ
+          bind dom-left
+          bind dom-right
+          bind cod-left
+          bind cod-right
+          bind eq-dom, x
+
+      back
+        make kernel-value.pi
+          bind mult, mult-many()
+          bind domain, dom-left
+          bind codomain, pw
+
+    case id-type-sigma-pointwise
+      take univ
+      take dom-left
+      take dom-right
+      take cod-left
+      take cod-right
+      take eq-dom
+
+      flex a2
+        dispatch-apply-cast
+          bind dispatch
+          bind st
+          bind from-type, dom-left
+          bind to-type, dom-right
+          bind proof, eq-dom
+          bind val, x
+
+      flex left-cod-val
+        close-over-with-dispatch
+          bind dispatch
+          bind st
+          bind cl, cod-left
+          bind x
+
+      flex right-cod-val
+        close-over-with-dispatch
+          bind dispatch
+          bind st
+          bind cl, cod-right
+          bind x, a2
+
+      flex cod-sort, univ
+
+      firm sift-target-1693
+        infer-value-sort
+          bind dispatch
+          bind st
+          bind val, left-cod-val
+
+      sift sift-target-1693
+        case some
+          take inferred-cod
+
+          case is-equal(kind-of(inferred-cod), 'prop')
+            save cod-sort, v-prop()
+
+        case none
+          flex nothing, 0
+
+      back
+        id-value-with-dispatch
+          bind dispatch
+          bind st
+          bind ty, cod-sort
+          bind left-value, left-cod-val
+          bind right-value, right-cod-val
+
+    case cast-pi-body
+      take dom-left
+      take dom-right
+      take cod-left
+      take cod-right
+      take eq-dom
+      take eq-cod
+      take fun-val
+
+      flex a1
+        dispatch-apply-cast
+          bind dispatch
+          bind st
+          bind from-type, dom-right
+          bind to-type, dom-left
+          bind proof, eq-dom
+          bind val, x
+
+      flex cod-eq
+        apply-value-with-dispatch
+          bind dispatch
+          bind st
+          bind given, eq-cod
+          bind x
+
+      back
+        dispatch-apply-cast dispatch
+          st
+          close-over-with-dispatch
+            bind dispatch
+            bind st
+            bind cl, cod-left
+            bind x, a1
+          close-over-with-dispatch
+            bind dispatch
+            bind st
+            bind cl, cod-right
+            bind x
+          cod-eq
+          apply-value-with-dispatch
+            bind dispatch
+            bind st
+            bind given, fun-val
+            bind x, a1
+
+    case refl-type-cod
+      take univ
+      take codomain
+
+      flex cod-val
+        close-over-with-dispatch
+          bind dispatch
+          bind st
+          bind cl, codomain
+          bind x
+
+      flex cod-sort, univ
+
+      firm sift-target-1729
+        infer-value-sort
+          bind dispatch
+          bind st
+          bind val, cod-val
+
+      sift sift-target-1729
+        case some
+          take inferred-cod
+
+          case is-equal(kind-of(inferred-cod), 'prop')
+            save cod-sort, v-prop()
+
+        case none
+          flex nothing, 0
+
+      back
+        make kernel-value.refl
+          bind type, cod-sort
+          bind value, cod-val
+
+    case const-value
+      take target
+      back target
+    case identity-lambda
+      back x
+
+    case id-type-true
+      firm self-const
+        make kernel-closure.const-value
+          bind target, x
+
+      back
+        make kernel-value.pi
+          bind mult, mult-many()
+          bind domain, x
+          bind codomain, self-const
+
+    case id-type-false
+      back x
+
+    case id-prop-equiv
+      take prop-left
+      take prop-right
+
+      firm left-const
+        make kernel-closure.const-value
+          bind target, prop-left
+
+      back
+        make kernel-value.pi
+          bind mult, mult-many()
+          bind domain, prop-right
+          bind codomain, left-const
+
+    case id-type-inductive-rest
+      take univ
+      take ind-left
+      take ind-right
+      take left-telescope
+      take right-telescope
+      take left-arguments
+      take right-arguments
+      take argument-index
+
+      sift
+        inductive-id-chain dispatch
+          st
+          univ
+          ind-left
+          ind-right
+          left-telescope
+          right-telescope
+          left-arguments
+          right-arguments
+          argument-index
+
+        case some
+          take chain
+          back chain
+
+        case none
+          back
+            make kernel-value.id
+              bind type, univ
+              bind left, ind-left
+              bind right, ind-right
+
+task is-zero-arity-inductive-value
+  take dispatch, like judge-dispatch
+  take st, like judge-state
+  take value, like kernel-value
+  like boolean
+
+  firm sift-target-1814
+    whnf-with-dispatch
+      bind dispatch
+      bind st
+      bind val, value
+
+  sift sift-target-1814
+    case rigid
+      take name
+      take spine
+
+      case
+        and
+          st.inductives.has(name)
+          is-equal(spine.length, 0)
+
+        firm reg, st.inductives.get(name)
+
+        back
+          and
+            not(reg.is-prop)
+            is-equal(add(reg.param-count, reg.index-count), 0)
+
+      back false
+
+    miss back false
+
+task apply-value-with-dispatch
+  take dispatch, like judge-dispatch
+  take st, like judge-state
+  take given, like kernel-value
+  take x, like kernel-value
+  like kernel-value
+
+  tick-eval(st)
+
+  flex fn
+    force-with-dispatch
+      bind dispatch
+      bind st
+      bind val, given
+
+  sift fn
+    case lam
+      take body
+
+      back
+        close-over-with-dispatch
+          bind dispatch
+          bind st
+          bind cl, body
+          bind x
+
+    case refl
+      take type
+      take value
+
+      firm forced-type
+        force-with-dispatch
+          bind dispatch
+          bind st
+          bind val, type
+
+      sift forced-type
+        case pi
+          take codomain
+
+          back
+            make kernel-value.refl
+              bind type
+                close-over-with-dispatch
+                  bind dispatch
+                  bind st
+                  bind cl, codomain
+                  bind x
+              bind value
+                apply-value-with-dispatch
+                  bind dispatch
+                  bind st
+                  bind given, value
+                  bind x
+
+        miss
+          case is-sort-value(forced-type)
+            firm inner
+              whnf-with-dispatch
+                bind dispatch
+                bind st
+                bind val, value
+
+            case
+              or
+                is-sort-value(inner)
+                is-zero-arity-inductive-value
+                  bind dispatch
+                  bind st
+                  bind value, inner
+
+              back v-identity-lambda()
+
+          # lint off L070 - kernel judging protocol prefix parsed by judge-call and elaboration
+          halt 'kernel-fault:applied a non-function'
+
+    case rigid
+      take name
+      take spine
+
+      # observational equality cast: `obsCast A B eq x`
+      firm sift-target-1883
+        dispatch-reduce-cast
+          bind dispatch
+          bind st
+          bind name
+          bind sp, spine
+          bind x
+
+      sift sift-target-1883
+        case some
+          take casted
+          back casted
+        case none
+          flex nothing, 0
+
+      # kernel-native inductive eliminator iota-reduction
+      firm sift-target-1891
+        reduce-inductive-elim
+          bind dispatch
+          bind st
+          bind name
+          bind sp, spine
+          bind x
+
+      sift sift-target-1891
+        case some
+          take reduced-elim
+          back reduced-elim
+        case none
+          flex nothing, 0
+
+      # the circle's computation rules, once a signature has
+      # enabled them
+      firm sift-target-1900
+        reduce-circle
+          bind dispatch
+          bind st
+          bind name
+          bind sp, spine
+          bind x
+
+      sift sift-target-1900
+        case some
+          take circle
+          back circle
+        case none
+          flex nothing, 0
+
+      # the quotient eliminator's computation rule:
+      # `quotLift A r B f h (quotMk A r a) --> f a`
+      firm sift-target-1909
+        reduce-quotient
+          bind dispatch
+          bind st
+          bind name
+          bind sp, spine
+          bind x
+
+      sift sift-target-1909
+        case some
+          take lifted
+          back lifted
+        case none
+          flex nothing, 0
+
+      # struct projection beta-reduction with 1-step guarded
+      # cofix unfolding
+      firm sift-target-1918
+        reduce-struct-proj
+          bind dispatch
+          bind st
+          bind name
+          bind sp, spine
+          bind x
+
+      sift sift-target-1918
+        case some
+          take projected
+          back projected
+        case none
+          flex nothing, 0
+
+      # the list eliminator's, on a list built by its two
+      # constructors
+      firm sift-target-1927
+        reduce-array
+          bind dispatch
+          bind st
+          bind name
+          bind sp, spine
+          bind x
+
+      sift sift-target-1927
+        case some
+          take folded
+          back folded
+
+        case none
+          flex made
+            make kernel-value.rigid
+              bind identity, next-value-identity()
+              bind name
+              bind spine, with-elim(spine, e-app(x))
+
+          back made
+
+    miss
+      sift extend-stuck(fn, e-app(x))
+        case some
+          take stuck
+          back stuck
+        case none
+          # lint off L070 - kernel judging protocol prefix parsed by judge-call and elaboration
+          halt 'kernel-fault:applied a non-function'
+
+  # lint off L070 - kernel judging protocol prefix parsed by judge-call and elaboration
+  halt 'kernel-fault:applied a non-function'
+
+# unfold a guarded cofix constant by exactly ONE step when
+# forced by an eliminator
+task unfold-cofix-once
+  take dispatch, like judge-dispatch
+  take st, like judge-state
+  take val, like kernel-value
+  like kernel-value
+
+  flex forced
+    force-with-dispatch
+      bind dispatch
+      bind st
+      bind val
+
+  sift forced
+    case rigid
+      take name
+      take spine
+
+      case and(st.cofix.has(name), st.definition.has(name))
+        back
+          force-with-dispatch
+            bind dispatch
+            bind st
+            bind val
+              unfold-rigid
+                bind dispatch
+                bind st
+                bind name
+                bind sp, spine
+
+      back
+        whnf-with-dispatch
+          bind dispatch
+          bind st
+          bind val, forced
+
+    miss back forced
+
+# struct projection beta-reduction:
+# `S__field p.. (make__S p.. f0..fk-1) --> f_i`, unfolding a
+# guarded cofix 1 step
+task reduce-struct-proj, mark private
+  take dispatch, like judge-dispatch
+  take st, like judge-state
+  take name, like text
+  take sp, like list kernel-elim
+  take x, like kernel-value
+  like maybe kernel-value
+
+  case is-equal(st.struct-projs.has(name), false)
+    back make none
+
+  flex pinfo, st.struct-projs.get(name)
+
+  case is-unequal(sp.length, pinfo.param-count)
+    back make none
+
+  flex target
+    unfold-cofix-once
+      bind dispatch
+      bind st
+      bind val, x
+
+  sift target
+    case rigid
+      take name, name ctor-name
+      take spine, name ctor-sp
+
+      case
+        and
+          is-equal(ctor-name, pinfo.ctor)
+          is-equal(ctor-sp.length, add(pinfo.param-count, pinfo.field-count))
+
+        flex at, add(pinfo.param-count, pinfo.field-index)
+
+        sift get(ctor-sp, at)
+          case app
+            take field-val
+            back make some, field-val
+          miss back make none
+
+      back make none
+
+    miss back make none
+
+# kernel-native inductive eliminator iota-reduction:
+#   plain     : `elim p.. A (C_i p.. f..) b0..bn-1 --> b_i f..`
+#   dependent : `elim p.. P b0..bn-1 (C_i p.. f..) --> b_i f..`
+#   indexed   : `elim p.. P b0..bn-1 ix.. (C_i p.. f..) --> b_i f..`
+task reduce-inductive-elim, mark private
+  take dispatch, like judge-dispatch
+  take st, like judge-state
+  take name, like text
+  take sp, like list kernel-elim
+  take x, like kernel-value
+  like maybe kernel-value
+
+  case is-equal(st.inductive-elims.has(name), false)
+    back make none
+
+  flex rule, st.inductive-elims.get(name)
+
+  case is-unequal(add(sp.length, 1), rule.arity)
+    back make none
+
+  flex args, make list
+
+  walk sp
+    take el
+
+    sift el
+      case app
+        take arg
+        args.push(arg)
+      miss back make none
+
+  args.push(x)
+
+  flex scrutinee, get(args, rule.scrutinee-pos)
+
+  flex major
+    unfold-cofix-once
+      bind dispatch
+      bind st
+      bind val, scrutinee
+
+  sift major
+    case rigid
+      take name, name ctor-name
+      take spine, name ctor-sp
+
+      case
+        is-equal
+          rule.ctors.has(ctor-name)
+          false
+
+        back make none
+
+      flex cinfo, rule.ctors.get ctor-name
+
+      case
+        is-unequal(ctor-sp.length, add(cinfo.param-count, cinfo.field-count))
+        back make none
+
+      flex branch-pos, add(rule.first-branch-pos, cinfo.index)
+
+      case is-minimum(branch-pos, args.length)
+        back make none
+
+      flex out, get(args, branch-pos)
+      flex fi, 0
+
+      walk case, is-below(fi, cinfo.field-count)
+        flex fframe, get(ctor-sp, add(cinfo.param-count, fi))
+
+        sift fframe
+          case app
+            take fval
+
+            save out
+              apply-value-with-dispatch
+                bind dispatch
+                bind st
+                bind given, out
+                bind x, fval
+
+          miss back make none
+
+        save fi, add(fi, 1)
+
+      back make some, out
+
+    miss back make none
+
+# attempt a single kernel-native rigid reduction on a saturated
+# or over-applied spine (so delayed metavariables solved later
+# still trigger iota / projection / cast reduction)
+task reduce-rigid-value
+  take dispatch, like judge-dispatch
+  take st, like judge-state
+  take name, like text
+  take sp, like list kernel-elim
+  like maybe kernel-value
+
+  flex arity, -1
+
+  fork
+    case st.inductive-elims.has(name)
+      save arity, st.inductive-elims.get(name).arity
+    miss
+      fork
+        case st.struct-projs.has(name)
+          save arity, add(st.struct-projs.get(name).param-count, 1)
+        miss
+          fork
+            case is-cast-const(st, name)
+              save arity, 4
+            miss
+              fork
+                case is-equal(name, 'arrayElim')
+                  save arity, 5
+                miss
+                  fork
+                    case is-equal(name, 'quotLift')
+                      save arity, 6
+                    miss
+                      fork
+                        case and(st.circle, is-equal(name, 'circleRec'))
+                          save arity, 4
+                        miss
+                          case and(st.circle, is-equal(name, 'circleApLoop'))
+                            save arity, 3
+
+  case
+    or
+      is-below(arity, 1)
+      is-below(sp.length, arity)
+
+    back make none
+
+  flex prefix, slice-to(sp, subtract(arity, 1))
+  flex last-frame, get(sp, subtract(arity, 1))
+
+  sift last-frame
+    case app
+      take arg
+
+      flex step, make none
+
+      fork
+        case st.inductive-elims.has(name)
+          save step
+            reduce-inductive-elim
+              bind dispatch
+              bind st
+              bind name
+              bind sp, prefix
+              bind x, arg
+        miss
+          fork
+            case st.struct-projs.has(name)
+              save step
+                reduce-struct-proj
+                  bind dispatch
+                  bind st
+                  bind name
+                  bind sp, prefix
+                  bind x, arg
+            miss
+              fork
+                case is-cast-const(st, name)
+                  save step
+                    dispatch-reduce-cast
+                      bind dispatch
+                      bind st
+                      bind name
+                      bind sp, prefix
+                      bind x, arg
+                miss
+                  fork
+                    case is-equal(name, 'arrayElim')
+                      save step
+                        reduce-array
+                          bind dispatch
+                          bind st
+                          bind name
+                          bind sp, prefix
+                          bind x, arg
+                    miss
+                      fork
+                        case is-equal(name, 'quotLift')
+                          save step
+                            reduce-quotient
+                              bind dispatch
+                              bind st
+                              bind name
+                              bind sp, prefix
+                              bind x, arg
+                        miss
+                          save step
+                            reduce-circle
+                              bind dispatch
+                              bind st
+                              bind name
+                              bind sp, prefix
+                              bind x, arg
+
+      sift step
+        case none
+          back make none
+
+        case some
+          take reduced
+
+          flex out, reduced
+          flex rest, slice-from(sp, arity)
+
+          walk rest
+            take el
+
+            save out
+              replay
+                bind dispatch
+                bind st
+                bind result, out
+                bind el
+
+          back make some, out
+
+    miss back make none
+
+task is-unfoldable-rigid
+  take dispatch, like judge-dispatch
+  take st, like judge-state
+  take val, like kernel-value
+  like boolean
+
+  case is-defined-rigid(st, val)
+    back true
+
+  sift val
+    case rigid
+      take name
+      take spine
+
+      firm sift-target-2203
+        reduce-rigid-value
+          bind dispatch
+          bind st
+          bind name
+          bind sp, spine
+
+      sift sift-target-2203
+        case some
+          back true
+        case none
+          back false
+
+    miss back false
+
+# the circle's rules: `circleRec A b l circleBase --> b` and
+# `circleApLoop A b l --> l`, none when the application is no
+# complete redex
+task reduce-circle, mark private
+  take dispatch, like judge-dispatch
+  take st, like judge-state
+  take name, like text
+  take sp, like list kernel-elim
+  take x, like kernel-value
+  like maybe kernel-value
+
+  case is-equal(st.circle, false)
+    back make none
+
+  case
+    and
+      is-equal(name, 'circleRec')
+      is-equal(sp.length, 3)
+
+    flex scrutinee
+      force-with-dispatch
+        bind dispatch
+        bind st
+        bind val, x
+
+    sift scrutinee
+      case rigid
+        take name, name scrutinee-name
+
+        case is-equal(scrutinee-name, 'circleBase')
+          flex b, get(sp, 1)
+
+          sift b
+            case app
+              take arg
+              back make some, arg
+            miss back make none
+
+        back make none
+
+      miss back make none
+
+  case
+    and
+      is-equal(name, 'circleApLoop')
+      is-equal(sp.length, 2)
+
+    back make some, x
+
+  back make none
+
+# THE LIST ELIMINATOR's rules (decision 001 of
+# note/project/term/proof): a list is built by `arrayEmpty A`
+# and `arrayPush A xs x` (the element at the END), and
+# `arrayElim A P e p` on one computes
+#   arrayElim A P e p (arrayEmpty A)        -->  e
+#   arrayElim A P e p (arrayPush A xs x)    -->  p xs x (arrayElim A P e p xs)
+# Lean's recursor of the same inductive, minor for minor, so the
+# exporter writes it as `Array.rec` and Lean checks the rule.
+# None when the application is no complete redex, or the list is
+# not built by a constructor
+task reduce-array, mark private
+  take dispatch, like judge-dispatch
+  take st, like judge-state
+  take name, like text
+  take sp, like list kernel-elim
+  take x, like kernel-value
+  like maybe kernel-value
+
+  case
+    or
+      is-unequal(name, 'arrayElim')
+      is-unequal(sp.length, 4)
+
+    back make none
+
+  flex major
+    whnf-with-dispatch
+      bind dispatch
+      bind st
+      bind val, x
+
+  sift major
+    case rigid
+      take name
+      take spine
+
+      case
+        and
+          is-equal(name, 'arrayEmpty')
+          is-equal(spine.length, 1)
+
+        sift get(sp, 2)
+          case app
+            take arg
+            back make some, arg
+          miss back make none
+
+      case
+        and
+          is-equal(name, 'arrayPush')
+          is-equal(spine.length, 3)
+
+        flex xs-elim, get(spine, 1)
+        flex last-elim, get(spine, 2)
+        flex step-elim, get(sp, 3)
+
+        sift xs-elim
+          case app
+            take arg
+
+            flex xs, arg
+
+            sift last-elim
+              case app
+                take arg
+
+                flex last, arg
+
+                sift step-elim
+                  case app
+                    take arg
+
+                    flex step, arg
+
+                    flex folded
+                      make kernel-value.rigid
+                        bind identity, next-value-identity()
+                        bind name, 'arrayElim'
+                        bind spine, sp
+
+                    flex below
+                      apply-value-with-dispatch
+                        bind dispatch
+                        bind st
+                        bind given, folded
+                        bind x, xs
+
+                    flex reduced
+                      apply-value-with-dispatch dispatch
+                        st
+                        apply-value-with-dispatch
+                          bind dispatch
+                          bind st
+                          bind given
+                            apply-value-with-dispatch
+                              bind dispatch
+                              bind st
+                              bind given, step
+                              bind x, xs
+                          bind x, last
+                        below
+
+                    back make some, reduced
+
+                  miss back make none
+
+              miss back make none
+
+          miss back make none
+
+      back make none
+
+    miss back make none
+
+# THE QUOTIENT ELIMINATOR's rule (Lean 4 `Quot.lift`
+# computation):
+#   quotLift A r B f h (quotMk A r a)  -->  f a
+# Sound because `quotLift` checks
+# `h : (x y : A) -> r x y -> Id B (f x) (f y)` before typing.
+task reduce-quotient, mark private
+  take dispatch, like judge-dispatch
+  take st, like judge-state
+  take name, like text
+  take sp, like list kernel-elim
+  take x, like kernel-value
+  like maybe kernel-value
+
+  case
+    or
+      is-unequal(name, 'quotLift')
+      is-unequal(sp.length, 5)
+
+    back make none
+
+  flex major
+    whnf-with-dispatch
+      bind dispatch
+      bind st
+      bind val, x
+
+  sift major
+    case rigid
+      take name, name ctor-name
+      take spine, name ctor-spine
+
+      case
+        and
+          is-equal(ctor-name, 'quotMk')
+          is-equal(ctor-spine.length, 3)
+
+        flex fun-elim, get(sp, 3)
+        flex elem-elim, get(ctor-spine, 2)
+
+        sift fun-elim
+          case app
+            take f-val
+
+            sift elem-elim
+              case app
+                take a-val
+
+                flex reduced
+                  apply-value-with-dispatch
+                    bind dispatch
+                    bind st
+                    bind given, f-val
+                    bind x, a-val
+
+                back make some, reduced
+
+              miss back make none
+
+          miss back make none
+
+      back make none
+
+    miss back make none
+
+# whether a value is observationally reflexivity: bare `refl`, a
+# pointwise `refl` lambda, or a pair of `refl` proofs
+task is-refl-value
+  take dispatch, like judge-dispatch
+  take st, like judge-state
+  take given, like kernel-value
+  like boolean
+
+  flex val
+    force-with-dispatch
+      bind dispatch
+      bind st
+      bind val, given
+
+  sift val
+    case refl
+      back true
+
+    case lam
+      take body
+
+      back
+        is-refl-value
+          bind dispatch
+          bind st
+          bind given
+            close-over-with-dispatch
+              bind dispatch
+              bind st
+              bind cl, body
+              bind x, neutral-var(-1)
+
+    case pair
+      take first
+      take second
+
+      back
+        and
+          is-refl-value
+            bind dispatch
+            bind st
+            bind given, first
+          is-refl-value
+            bind dispatch
+            bind st
+            bind given, second
+
+    miss back false
+
+task apply-j, mark private
+  take dispatch, like judge-dispatch
+  take st, like judge-state
+  take given, like kernel-value
+  take motive, like kernel-value
+  take base, like kernel-value
+  like kernel-value
+
+  flex proof
+    force-with-dispatch
+      bind dispatch
+      bind st
+      bind val, given
+
+  sift proof
+    case refl
+      back base
+
+    case lam
+      case
+        is-refl-value
+          bind dispatch
+          bind st
+          bind given, proof
+
+        back base
+
+      flex sp, make list
+
+      back
+        make kernel-value.j-elim
+          bind proof
+          bind motive
+          bind base
+          bind spine, sp
+
+    case pair
+      case
+        is-refl-value
+          bind dispatch
+          bind st
+          bind given, proof
+
+        back base
+
+      flex sp, make list
+
+      back
+        make kernel-value.j-elim
+          bind proof
+          bind motive
+          bind base
+          bind spine, sp
+
+    miss
+      sift extend-stuck(proof, e-j(motive, base))
+        case some
+          take stuck
+          back stuck
+        case none
+          # lint off L070 - kernel judging protocol prefix parsed by judge-call and elaboration
+          halt 'kernel-fault:J on a non-identity'
+
+  # lint off L070 - kernel judging protocol prefix parsed by judge-call and elaboration
+  halt 'kernel-fault:J on a non-identity'

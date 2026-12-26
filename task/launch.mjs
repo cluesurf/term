@@ -56,6 +56,9 @@ const rawArguments = process.argv.slice(2)
 let bypassCache = false
 let preferNative = readBridgeEnv('FATE_LAUNCH_NATIVE', 'TERM_LAUNCH_NATIVE') === '1'
 let forceNode = readBridgeEnv('FATE_LAUNCH_ENGINE', 'TERM_LAUNCH_ENGINE') === 'node'
+let forceNodeWorkers =
+  readBridgeEnv('FATE_NODE_WORKERS', 'TERM_NODE_WORKERS') === '1' ||
+  readBridgeEnv('FATE_NODE_WORKERS', 'TERM_NODE_WORKERS') === 'true'
 let enableCpuProf = readBridgeEnv('FATE_LAUNCH_CPU_PROF', 'TERM_LAUNCH_CPU_PROF') === '1'
 let startIndex = 0
 
@@ -70,6 +73,9 @@ while (startIndex < rawArguments.length) {
   } else if (token === '--node') {
     forceNode = true
     startIndex += 1
+  } else if (token === '--node-workers') {
+    forceNodeWorkers = true
+    startIndex += 1
   } else if (token === '--cpu-prof') {
     enableCpuProf = true
     startIndex += 1
@@ -80,10 +86,15 @@ while (startIndex < rawArguments.length) {
 
 const name = rawArguments[startIndex]
 const rest = rawArguments.slice(startIndex + 1)
+if (rest.includes('--node-workers')) {
+  forceNodeWorkers = true
+} else if (forceNodeWorkers && name === 'port-build') {
+  rest.push('--node-workers')
+}
 
 if (!name) {
   console.error(
-    'usage: node task/launch.mjs [--no-cache] [--native|--node] [--cpu-prof] <task name under task/> [argument ...]',
+    'usage: node task/launch.mjs [--no-cache] [--native|--node] [--node-workers] [--cpu-prof] <task name under task/> [argument ...]',
   )
   process.exit(2)
 }
@@ -129,6 +140,12 @@ const NON_BUILD_TERM_ENV_VARS = new Set([
   'FATE_LAUNCH_ENGINE',
   'FATE_LAUNCH_NATIVE',
   'FATE_LAUNCH_CPU_PROF',
+  'FATE_NATIVE_DRIVER',
+  'FATE_NODE_WORKERS',
+  'FATE_PORT_SCOPE',
+  'FATE_PORT_WORKERS',
+  'FATE_TRUST_FRESH_PORTS',
+  'FATE_BUNDLE_FORCE',
   'FATE_PORT_METRICS',
   'FATE_PORT_TIMINGS_FILE',
   'FATE_REMOTE_CACHE',
@@ -146,6 +163,12 @@ const NON_BUILD_TERM_ENV_VARS = new Set([
   'TERM_LAUNCH_ENGINE',
   'TERM_LAUNCH_NATIVE',
   'TERM_LAUNCH_CPU_PROF',
+  'TERM_NATIVE_DRIVER',
+  'TERM_NODE_WORKERS',
+  'TERM_PORT_SCOPE',
+  'TERM_PORT_WORKERS',
+  'TERM_TRUST_FRESH_PORTS',
+  'TERM_BUNDLE_FORCE',
   'TERM_PORT_METRICS',
   'TERM_PORT_TIMINGS_FILE',
   'TERM_REMOTE_CACHE',
@@ -434,7 +457,82 @@ function resolveCpuProfileDirectory() {
   return join(ROOT, '.base', WORKSPACE_CACHE_SCOPE, 'code', 'profile')
 }
 
-function runCompiledTask(programPath, timingState) {
+function probeNativeBinary(binaryPath) {
+  if (typeof binaryPath !== 'string' || binaryPath.length === 0 || !existsSync(binaryPath)) {
+    return false
+  }
+  try {
+    const probe = spawnSync(binaryPath, ['--version'], {
+      cwd: ROOT,
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'pipe'],
+      timeout: 3000,
+    })
+    if (probe.status !== 0) {
+      return false
+    }
+    const output = `${probe.stdout ?? ''}${probe.stderr ?? ''}`.trim()
+    return output.length > 0
+  } catch {
+    return false
+  }
+}
+
+function resolveFreshHostNativeBinary() {
+  const verified = resolveWorkspaceNativeBinary()
+  if (verified && probeNativeBinary(verified.binary)) {
+    return verified
+  }
+  const binaryCandidates = process.platform === 'win32' ? ['fate.exe', 'term.exe'] : ['fate', 'term']
+  const bundlePath = join(ROOT, 'host', 'line.js')
+  let bundleMtimeMs = 0
+  if (existsSync(bundlePath)) {
+    try {
+      bundleMtimeMs = statSync(bundlePath).mtimeMs
+    } catch {
+      bundleMtimeMs = 0
+    }
+  }
+  for (const binaryName of binaryCandidates) {
+    const candidate = join(ROOT, 'host', 'native', binaryName)
+    if (!existsSync(candidate)) {
+      continue
+    }
+    try {
+      const candidateStat = statSync(candidate)
+      if (!candidateStat.isFile()) {
+        continue
+      }
+      if (bundleMtimeMs > 0 && bundleMtimeMs > candidateStat.mtimeMs) {
+        continue
+      }
+      if (probeNativeBinary(candidate)) {
+        return { binary: candidate, digest: '' }
+      }
+    } catch {
+      // Try next candidate
+    }
+  }
+  return undefined
+}
+
+function resolveNativeFateDriver(pin) {
+  const explicitDriver = readBridgeEnv('FATE_NATIVE_DRIVER', 'TERM_NATIVE_DRIVER')
+  if (explicitDriver && probeNativeBinary(explicitDriver)) {
+    return { binary: explicitDriver, source: 'env' }
+  }
+  const hostNative = resolveFreshHostNativeBinary()
+  if (hostNative) {
+    return { binary: hostNative.binary, source: 'workspace' }
+  }
+  const stage0Native = resolveVerifiedNativeStage0(pin)
+  if (stage0Native && !stage0Native.missing && probeNativeBinary(stage0Native.binary)) {
+    return { binary: stage0Native.binary, source: 'stage0' }
+  }
+  return undefined
+}
+
+function runCompiledTask(programPath, timingState, nativeDriverPath) {
   const nodeArguments = []
   if (enableCpuProf) {
     const profileDirectory = resolveCpuProfileDirectory()
@@ -442,11 +540,25 @@ function runCompiledTask(programPath, timingState) {
     nodeArguments.push('--cpu-prof', `--cpu-prof-dir=${profileDirectory}`)
   }
   nodeArguments.push('--import', 'tsx', programPath, ...rest)
+  const childEnvironment = {
+    ...process.env,
+    FATE_TASK_PROGRAM: programPath,
+    TERM_TASK_PROGRAM: programPath,
+  }
+  if (name === 'port-build') {
+    if (forceNodeWorkers || forceNode) {
+      childEnvironment.FATE_NODE_WORKERS = '1'
+      delete childEnvironment.FATE_NATIVE_DRIVER
+      delete childEnvironment.TERM_NATIVE_DRIVER
+    } else if (typeof nativeDriverPath === 'string' && nativeDriverPath.length > 0) {
+      childEnvironment.FATE_NATIVE_DRIVER = nativeDriverPath
+    }
+  }
   const execStartMs = performance.now()
   const run = spawnSync(process.execPath, nodeArguments, {
     cwd: ROOT,
     stdio: 'inherit',
-    env: { ...process.env, FATE_TASK_PROGRAM: programPath, TERM_TASK_PROGRAM: programPath },
+    env: childEnvironment,
   })
   const execMs = Math.round((performance.now() - execStartMs) * 10) / 10
   const totalMs = Math.round((performance.now() - launchStartMs) * 10) / 10
@@ -581,7 +693,7 @@ let jsId = pin.id
 const NODE_BOOTSTRAP_TASKS = new Set(['port-build', 'stage0', 'port-trace/probe'])
 const skipNativeStage0 = forceNode || (NODE_BOOTSTRAP_TASKS.has(name) && !preferNative)
 const nativeStage0 = skipNativeStage0 ? undefined : resolveVerifiedNativeStage0(pin)
-if (nativeStage0 && !nativeStage0.missing) {
+if (nativeStage0 && !nativeStage0.missing && probeNativeBinary(nativeStage0.binary)) {
   const stage0CheckMs = Math.round((performance.now() - stage0CheckStartMs) * 10) / 10
   const file = resolveTaskFile(name)
   const execStartMs = performance.now()
@@ -620,7 +732,7 @@ if (nativeStage0 && nativeStage0.missing) {
 // Optional verified workspace native binary fast path (never used for port-build to preserve stage0 isolation)
 if (!forceNode && preferNative && name !== 'port-build') {
   const workspaceNative = resolveWorkspaceNativeBinary()
-  if (workspaceNative) {
+  if (workspaceNative && probeNativeBinary(workspaceNative.binary)) {
     const stage0CheckMs = Math.round((performance.now() - stage0CheckStartMs) * 10) / 10
     const file = resolveTaskFile(name)
     const execStartMs = performance.now()
@@ -645,6 +757,8 @@ if (!forceNode && preferNative && name !== 'port-build') {
     process.exit(run.status ?? 1)
   }
 }
+const portBuildNativeDriver =
+  name === 'port-build' && !forceNode && !forceNodeWorkers ? resolveNativeFateDriver(pin)?.binary ?? '' : ''
 const stage0CheckMs = Math.round((performance.now() - stage0CheckStartMs) * 10) / 10
 
 const fateBundle = join(homedir(), '.base', '@fate', 'code', 'stage0', jsId, 'compile.mjs')
@@ -674,12 +788,16 @@ if (!bypassCache) {
     if (traceCache) {
       console.error(`launch: cache hit for ${name} (${checked.manifest.programHash.slice(0, 12)})`)
     }
-    runCompiledTask(checked.manifest.programPath, {
-      cacheStatus: 'hit',
-      stage0CheckMs,
-      cacheCheckMs,
-      compileMs: 0,
-    })
+    runCompiledTask(
+      checked.manifest.programPath,
+      {
+        cacheStatus: 'hit',
+        stage0CheckMs,
+        cacheCheckMs,
+        compileMs: 0,
+      },
+      portBuildNativeDriver,
+    )
   }
   missReason = checked.reason
 }
@@ -823,9 +941,13 @@ if (traceCache) {
   console.error(`launch: cache miss for ${name} (${programHash.slice(0, 12)}) reason=${missReason} stage0.compile=${compileMs}ms`)
 }
 
-runCompiledTask(program, {
-  cacheStatus: bypassCache ? 'bypass' : 'miss',
-  stage0CheckMs,
-  cacheCheckMs,
-  compileMs,
-})
+runCompiledTask(
+  program,
+  {
+    cacheStatus: bypassCache ? 'bypass' : 'miss',
+    stage0CheckMs,
+    cacheCheckMs,
+    compileMs,
+  },
+  portBuildNativeDriver,
+)

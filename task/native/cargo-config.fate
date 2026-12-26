@@ -1,0 +1,652 @@
+# Cargo configuration, fast linker detection, sccache wrapper
+# compatibility, and release profile normalization for emitted
+# Rust workspaces.
+
+load @fate/base/bytes
+  find to-text, name bytes-to-text
+
+load @fate/base/environment
+  find has-variable
+  find variable
+
+load @fate/base/environment/path
+  find known-directory
+
+load @fate/base/file/blocking
+  find exists, name path-exists
+  find read, name read-file
+  find resolve-real
+  find write-path
+
+load @fate/base/file/create
+  find make-folder
+
+load @fate/base/hash
+  find hash
+
+load @fate/base/list
+  find list
+
+load @fate/base/machine
+  find read-platform
+
+load @fate/base/path
+  find join, name path-join
+
+load @fate/base/process/run-wait
+  find run-wait
+
+load @fate/base/text
+  find contains, name text-contains
+  find replace-all
+  find split
+  find starts-with
+  find substring
+  find to-lower-case
+  find trim
+
+load @fate/base/text/unicode
+  find rune-to-text
+
+# Detected host linker choice for fast Cargo release linking.
+form fast-linker-selection
+  link kind, like text
+  link directory, like text
+
+# Effective Cargo release profile values for root Cargo.toml.
+form cargo-release-tuning
+  link lto, like text
+  link optimization-level, like text
+  link codegen-units, like text
+  link strip, like text
+  link panic-mode, like text
+
+# Escapes a TOML basic string value.
+task toml-basic-escape, mark private
+  take value, like text
+  like text
+
+  firm backslash, rune-to-text(92)
+
+  firm escaped-slashes
+    replace-all
+      bind value
+      bind search, backslash
+      bind replacement, '{backslash}{backslash}'
+
+  back
+    replace-all
+      bind value, escaped-slashes
+      bind search, '"'
+      bind replacement, '{backslash}"'
+
+# Normalizes a filesystem path into a TOML basic string with
+# forward slashes.
+task toml-path-escape, mark private
+  take value, like text
+  like text
+
+  firm backslash, rune-to-text(92)
+  firm unc-prefix, '{backslash}{backslash}?{backslash}'
+  flex stripped, value
+
+  case starts-with(stripped, unc-prefix)
+    save stripped, substring(stripped, 4)
+
+  firm slashed
+    replace-all
+      bind value, stripped
+      bind search, backslash
+      bind replacement, '/'
+
+  back
+    replace-all
+      bind value, slashed
+      bind search, '"'
+      bind replacement, '{backslash}"'
+
+# Reads the first non-empty environment variable across Fate and
+# Term names.
+task read-cargo-bridge-variable, mark private
+  take fate-name, like text
+  take term-name, like text
+  like text
+
+  case has-variable(fate-name)
+    firm fate-value, trim(variable(fate-name))
+
+    case is-present(fate-value)
+      back fate-value
+
+  case has-variable(term-name)
+    firm term-value, trim(variable(term-name))
+
+    case is-present(term-value)
+      back term-value
+
+  back ''
+
+# Probes whether an external command exits cleanly with one
+# flag.
+task probe-command-available, mark private
+  take command, like text
+  take flag, like text
+  like boolean
+
+  flex arguments, like list text
+    make list
+
+  arguments.push(flag)
+
+  flex available, false
+
+  risk
+    firm ran, run-wait(command, arguments)
+    save available, is-same(ran.code, 0)
+
+    hook halt
+      take ignored-problem
+
+      save available, false
+
+  back available
+
+# Probes Rust's bundled gcc-ld directory containing ld.lld when
+# present.
+task detect-bundled-rust-lld-directory, mark private
+  like text
+
+  firm sysroot-arguments, split('--print sysroot', ' ')
+  firm host-arguments, split('-vV', ' ')
+
+  flex sysroot, ''
+  flex host-triple, ''
+
+  risk
+    firm sysroot-run, run-wait('rustc', sysroot-arguments)
+
+    case is-same(sysroot-run.code, 0)
+      save sysroot, bytes-to-text(sysroot-run.output).trim()
+
+    firm host-run, run-wait('rustc', host-arguments)
+
+    case is-same(host-run.code, 0)
+      walk split(bytes-to-text(host-run.output), '\n')
+        take raw-line
+
+        firm trimmed-line, raw-line.trim()
+
+        case starts-with(trimmed-line, 'host:')
+          save host-triple, substring(trimmed-line, 5).trim()
+
+    hook halt
+      take ignored-problem
+
+      save sysroot, ''
+
+  case or(is-absent(sysroot), is-absent(host-triple))
+    back ''
+
+  firm gcc-ld-directory
+    path-join
+      path-join(path-join(path-join(sysroot, 'lib'), 'rustlib'), host-triple)
+      'bin/gcc-ld'
+
+  firm lld-binary, path-join(gcc-ld-directory, 'ld.lld')
+
+  case path-exists(lld-binary)
+    back gcc-ld-directory
+
+  back ''
+
+# Detects the fastest available linker on the current host
+# unless overridden by FATE_CARGO_LINKER / TERM_CARGO_LINKER.
+task detect-fast-linker
+  like fast-linker-selection
+
+  firm override-raw
+    to-lower-case
+      read-cargo-bridge-variable('FATE_CARGO_LINKER', 'TERM_CARGO_LINKER')
+
+  case is-same(override-raw, 'default')
+    back
+      make fast-linker-selection
+        bind kind, 'default'
+        bind directory, ''
+
+  firm platform, read-platform()
+
+  case is-same(platform, 'linux')
+    case
+      or
+        is-same(override-raw, 'mold')
+        is-absent(override-raw)
+
+      case probe-command-available('mold', '--version')
+        back
+          make fast-linker-selection
+            bind kind, 'mold'
+            bind directory, ''
+
+    case
+      or
+        is-same(override-raw, 'rust-lld')
+        is-absent(override-raw)
+
+      firm bundled-directory, detect-bundled-rust-lld-directory()
+
+      case is-present(bundled-directory)
+        back
+          make fast-linker-selection
+            bind kind, 'rust-lld'
+            bind directory, bundled-directory
+
+    case
+      or
+        is-same(override-raw, 'lld')
+        is-absent(override-raw)
+
+      case
+        or
+          probe-command-available('ld.lld', '--version')
+          probe-command-available('lld', '--version')
+
+        back
+          make fast-linker-selection
+            bind kind, 'lld'
+            bind directory, ''
+
+  case is-same(platform, 'win32')
+    case
+      or
+        is-same(override-raw, 'lld-link')
+        is-same(override-raw, 'lld')
+        is-absent(override-raw)
+
+      case probe-command-available('lld-link', '--version')
+        back
+          make fast-linker-selection
+            bind kind, 'lld-link'
+            bind directory, ''
+
+  case
+    and
+      is-same(platform, 'darwin')
+      is-same(override-raw, 'lld')
+
+    case probe-command-available('ld64.lld', '--version')
+      back
+        make fast-linker-selection
+          bind kind, 'lld-darwin'
+          bind directory, ''
+
+  back
+    make fast-linker-selection
+      bind kind, 'default'
+      bind directory, ''
+
+# Resolves RUSTC_WRAPPER from process environment or Fate bridge
+# variables.
+task resolve-rustc-wrapper
+  like text
+
+  case has-variable('RUSTC_WRAPPER')
+    firm current, trim(variable('RUSTC_WRAPPER'))
+
+    case is-present(current)
+      back current
+
+  back
+    read-cargo-bridge-variable('FATE_RUSTC_WRAPPER', 'TERM_RUSTC_WRAPPER')
+
+# Returns true when RUSTC_WRAPPER points to sccache.
+task is-sccache-wrapper-active
+  like boolean
+
+  firm wrapper, to-lower-case(resolve-rustc-wrapper())
+  back text-contains(wrapper, 'sccache')
+
+# Applies RUSTC_WRAPPER and sccache-safe CARGO_INCREMENTAL
+# settings to a Cargo subprocess environment hash without
+# clobbering user settings, returning the updated environment
+# map (value semantics safe across backends).
+task apply-cargo-accelerator-environment
+  take environment, like hash text, text
+  take jobs, like number
+  take incremental-preferred, like boolean
+  like hash text, text
+
+  firm wrapper, resolve-rustc-wrapper()
+  firm sccache-active, text-contains(to-lower-case(wrapper), 'sccache')
+  flex updated, environment
+
+  case is-present(wrapper)
+    updated.set('RUSTC_WRAPPER', wrapper)
+
+  case is-above(jobs, 0)
+    updated.set('CARGO_BUILD_JOBS', '{jobs}')
+
+  fork
+    case sccache-active
+      # sccache cannot cache rustc invocations when incremental
+      # compilation is enabled.
+      updated.set('CARGO_INCREMENTAL', '0')
+    case incremental-preferred
+      updated.set('CARGO_INCREMENTAL', '1')
+
+  back updated
+
+# Builds one TOML `rustflags = [...]` assignment line.
+task format-rustflags-line, mark private
+  take home-toml, like text
+  take cargo-home-toml, like text
+  take real-toml, like text
+  take shared-cache-mode, like boolean
+  take extra-flags, like list text
+  like text
+
+  flex flags, like list text
+    make list
+
+  flags.push('"-Awarnings"')
+
+  case not(shared-cache-mode)
+    flags.push('"--remap-path-prefix={home-toml}=/home"')
+    flags.push('"--remap-path-prefix={cargo-home-toml}=/cargo"')
+    flags.push('"--remap-path-prefix={real-toml}=/build"')
+
+  walk extra-flags
+    take flag
+
+    flags.push('"{flag}"')
+
+  back 'rustflags = [{flags.join(', ')}]'
+
+# Declarative lace renderer for reproducible, fast-linker
+# .cargo/config.toml.
+lace render-cargo-config-toml
+  mark braces, 2
+  take build-rustflags-line, like text
+  take macos-rustflags-line, like text
+  take linux-rustflags-line, like text
+  take epoch-toml, like text
+  take linker-kind, like text
+
+  '[build]'
+  line
+  '{{build-rustflags-line}}'
+  line
+  line
+  '[target.\'cfg(target_os = "macos")\']'
+  line
+  '{{macos-rustflags-line}}'
+  line
+  case is-same(linker-kind, 'mold')
+    line
+    '[target.\'cfg(target_os = "linux")\']'
+    line
+    'linker = "clang"'
+    line
+    '{{linux-rustflags-line}}'
+    line
+  case
+    or
+      is-same(linker-kind, 'rust-lld')
+      is-same(linker-kind, 'lld')
+
+    line
+    '[target.\'cfg(target_os = "linux")\']'
+    line
+    '{{linux-rustflags-line}}'
+    line
+  case is-same(linker-kind, 'lld-link')
+    line
+    '[target.\'cfg(target_os = "windows")\']'
+    line
+    'linker = "lld-link"'
+    line
+  line
+  '[env]'
+  line
+  'SOURCE_DATE_EPOCH = { value = "{{epoch-toml}}", force = false }'
+  line
+  'ZERO_AR_DATE = { value = "1", force = false }'
+  line
+
+# Builds the `.cargo/config.toml` content for an emitted Rust
+# crate directory.
+task build-cargo-config-toml
+  take crate-directory, like text
+  like text
+
+  firm real-directory, resolve-real(crate-directory)
+  firm home-directory, known-directory('home')
+  flex cargo-home, path-join(home-directory, '.cargo')
+
+  case has-variable('CARGO_HOME')
+    firm configured-cargo-home, variable('CARGO_HOME').trim()
+
+    case is-present(configured-cargo-home)
+      save cargo-home, configured-cargo-home
+
+  flex epoch, '315532800'
+
+  case has-variable('SOURCE_DATE_EPOCH')
+    firm configured-epoch, variable('SOURCE_DATE_EPOCH').trim()
+
+    case is-present(configured-epoch)
+      save epoch, configured-epoch
+
+  firm linker, detect-fast-linker()
+
+  firm shared-cache-flag
+    read-cargo-bridge-variable
+      bind fate-name, 'FATE_CARGO_SHARED_CACHE'
+      bind term-name, 'TERM_CARGO_SHARED_CACHE'
+
+  firm shared-cache-mode
+    or
+      is-same(shared-cache-flag, '1')
+      is-sccache-wrapper-active()
+
+  firm home-toml, toml-path-escape(home-directory)
+  firm cargo-home-toml, toml-path-escape(cargo-home)
+  firm real-toml, toml-path-escape(real-directory)
+  firm linker-directory-toml, toml-path-escape(linker.directory)
+
+  firm no-extra-flags, like list text
+    make list
+
+  firm build-rustflags-line
+    format-rustflags-line
+      bind home-toml
+      bind cargo-home-toml
+      bind real-toml
+      bind shared-cache-mode
+      bind extra-flags, no-extra-flags
+
+  flex macos-extra-flags, like list text
+    make list
+
+  case is-same(linker.kind, 'lld-darwin')
+    macos-extra-flags.push('-C')
+    macos-extra-flags.push('link-arg=-fuse-ld=lld')
+
+  case not(shared-cache-mode)
+    macos-extra-flags.push('-C')
+    macos-extra-flags.push('link-arg=-Wl,-oso_prefix,{real-toml}/')
+
+  firm macos-rustflags-line
+    format-rustflags-line
+      bind home-toml
+      bind cargo-home-toml
+      bind real-toml
+      bind shared-cache-mode
+      bind extra-flags, macos-extra-flags
+
+  flex linux-extra-flags, like list text
+    make list
+
+  fork
+    case is-same(linker.kind, 'mold')
+      linux-extra-flags.push('-C')
+      linux-extra-flags.push('link-arg=-fuse-ld=mold')
+    case is-same(linker.kind, 'rust-lld')
+      linux-extra-flags.push('-C')
+      linux-extra-flags.push('link-arg=-B{linker-directory-toml}')
+      linux-extra-flags.push('-C')
+      linux-extra-flags.push('link-arg=-fuse-ld=lld')
+    case is-same(linker.kind, 'lld')
+      linux-extra-flags.push('-C')
+      linux-extra-flags.push('link-arg=-fuse-ld=lld')
+
+  firm linux-rustflags-line
+    format-rustflags-line
+      bind home-toml
+      bind cargo-home-toml
+      bind real-toml
+      bind shared-cache-mode
+      bind extra-flags, linux-extra-flags
+
+  back
+    render-cargo-config-toml
+      bind build-rustflags-line
+      bind macos-rustflags-line
+      bind linux-rustflags-line
+      bind epoch-toml, toml-basic-escape(epoch)
+      bind linker-kind, linker.kind
+
+# Renders the normalized `[profile.release]` TOML block.
+lace render-release-profile-section, mark private
+  take tuning, like cargo-release-tuning
+
+  '[profile.release]'
+  line
+  'opt-level = {tuning.optimization-level}'
+  line
+  'lto = {tuning.lto}'
+  line
+  'codegen-units = {tuning.codegen-units}'
+  line
+  'panic = "{tuning.panic-mode}"'
+  line
+  'strip = "{tuning.strip}"'
+  line
+
+# Normalizes a TOML lto literal (`off`/`false`, `true`,
+# `"thin"`, `"fat"`).
+task format-toml-lto-value, mark private
+  take raw-lto, like text
+  like text
+
+  firm lowered, to-lower-case(raw-lto.trim())
+
+  case
+    or
+      is-same(lowered, 'off')
+      is-same(lowered, 'false')
+      is-absent(lowered)
+
+    back 'false'
+
+  case is-same(lowered, 'true')
+    back 'true'
+
+  back '"{lowered}"'
+
+# Normalizes a TOML optimization level literal (`0`..`3`
+# unquoted, `"s"`/`"z"` quoted).
+task format-toml-optimization-level, mark private
+  take raw-level, like text
+  like text
+
+  firm lowered, to-lower-case(raw-level.trim())
+
+  case
+    or
+      is-same(lowered, '0')
+      is-same(lowered, '1')
+      is-same(lowered, '2')
+      is-same(lowered, '3')
+
+    back lowered
+
+  case is-absent(lowered)
+    back '2'
+
+  back '"{lowered}"'
+
+# Replaces or appends `[profile.release]` in root `Cargo.toml`
+# so parallel release codegen (`codegen-units = 16` by default)
+# is guaranteed without touching unrelated sections. Returns
+# true when the file changed on disk.
+task ensure-cargo-release-profile
+  take cargo-manifest-path, like text
+  take optimization-level, like text
+  take lto, like text
+  take codegen-units, like text
+  take strip, like text
+  like boolean
+
+  case not(path-exists(cargo-manifest-path))
+    back false
+
+  firm original, read-file(cargo-manifest-path)
+
+  firm formatted-tuning
+    make cargo-release-tuning
+      bind lto, format-toml-lto-value(lto)
+      bind optimization-level
+        format-toml-optimization-level(optimization-level)
+      bind codegen-units
+      bind strip
+      bind panic-mode, 'abort'
+
+  firm replacement-block
+    render-release-profile-section
+      bind tuning, formatted-tuning
+
+  firm lines, split(original, '\n')
+
+  flex kept-lines, like list text
+    make list
+
+  flex skipping-release, false
+  flex inserted, false
+
+  walk lines
+    take raw-line
+
+    firm trimmed-line, raw-line.trim()
+
+    case is-same(trimmed-line, '[profile.release]')
+      save skipping-release, true
+
+      case not(inserted)
+        kept-lines.push(replacement-block.trim())
+
+        save inserted, true
+
+      turn next
+
+    case
+      and
+        skipping-release
+        starts-with(trimmed-line, '[')
+
+      save skipping-release, false
+
+    case not(skipping-release)
+      kept-lines.push(raw-line)
+
+  case not(inserted)
+    kept-lines.push('')
+    kept-lines.push(replacement-block.trim())
+
+  firm updated, '{trim(kept-lines.join('\n'))}\n'
+
+  case is-same(updated, original)
+    back false
+
+  make-folder(path-join(cargo-manifest-path, '..'))
+  back write-path(cargo-manifest-path, updated)

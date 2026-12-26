@@ -1,10 +1,11 @@
 #!/bin/sh
 # Pure POSIX native-first Term task runner (zero Node on the native path).
 # Priority:
-#   1. Verified fresh host/native/term(.exe)
-#   2. Native `term` on PATH (when TERM_VERIFY_STRICT != 1 and TERM_REQUIRE_NATIVE != 1)
-#   3. Optional last-resort bootstrap fallback to host/line.js ONLY when no native binary is available
-# Usage: sh task/run.sh <task.term> [-- <verb> [args...]]
+#   1. Explicit FATE_NATIVE_DRIVER (or TERM_NATIVE_DRIVER) binary when set and executable
+#   2. Verified fresh host/native/fate(.exe) (checking compiler sources rather than raw line.js mtime)
+#   3. Native `fate`/`term` on PATH (when TERM_VERIFY_STRICT != 1 and TERM_REQUIRE_NATIVE != 1)
+#   4. Optional last-resort bootstrap fallback to host/line.js ONLY when no native binary is available
+# Usage: sh task/run.sh <task.fate> [-- <verb> [args...]]
 set -eu
 
 SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
@@ -61,6 +62,8 @@ esac
 
 STRICT="${FATE_VERIFY_STRICT:-${TERM_VERIFY_STRICT:-0}}"
 REQUIRE_NATIVE="${FATE_REQUIRE_NATIVE:-${TERM_REQUIRE_NATIVE:-0}}"
+FORCE_NODE="${FATE_RELEASE_FORCE_NODE:-${TERM_RELEASE_FORCE_NODE:-0}}"
+NATIVE_DRIVER="${FATE_NATIVE_DRIVER:-${TERM_NATIVE_DRIVER:-}}"
 
 sha256_file() {
   if [ ! -f "$1" ]; then
@@ -232,6 +235,19 @@ resolve_port_manifest() {
   fi
 }
 
+compiler_sources_newer_than() {
+  ref_bin="$1"
+  for src_dir in "$ROOT/deck/compiler/code" "$ROOT/deck/command/code" "$ROOT/deck/base/code"; do
+    if [ -d "$src_dir" ]; then
+      newer_hit=$(find "$src_dir" -type f \( -name '*.fate' -o -name '*.term' -o -name '*.tree' \) -newer "$ref_bin" -print 2>/dev/null | head -n 1 || true)
+      if [ -n "$newer_hit" ]; then
+        return 0
+      fi
+    fi
+  done
+  return 1
+}
+
 check_native_freshness() {
   native_manifest="$ROOT/host/native/artifact-manifest.json"
   port_manifest=$(resolve_port_manifest)
@@ -246,6 +262,9 @@ check_native_freshness() {
     if [ "$STRICT" = "1" ]; then
       echo "task/run.sh: $NATIVE_REL is missing host/native/artifact-manifest.json under FATE_VERIFY_STRICT/TERM_VERIFY_STRICT=1. Run: pnpm run make:native or pnpm run make:cli" >&2
       return 3
+    fi
+    if compiler_sources_newer_than "$NATIVE_BIN"; then
+      return 10
     fi
     return 0
   fi
@@ -272,8 +291,10 @@ check_native_freshness() {
 
   manifest_port_hash=$(json_string_field "$native_manifest" "portManifestHash")
   if [ -n "$current_port_hash" ] && [ -n "$manifest_port_hash" ] && [ "$manifest_port_hash" != "$current_port_hash" ]; then
-    echo "task/run.sh: $NATIVE_REL is stale relative to port-build.json; using fresh host/line.js" >&2
-    return 10
+    if [ "$STRICT" = "1" ] || compiler_sources_newer_than "$NATIVE_BIN"; then
+      echo "task/run.sh: $NATIVE_REL is stale relative to compiler sources or port-build.json; using fresh host/line.js" >&2
+      return 10
+    fi
   fi
 
   return 0
@@ -337,8 +358,19 @@ check_node_freshness() {
   return 0
 }
 
-# 1. Preferred path: verified native binary (zero Node)
-if [ -n "$NATIVE_BIN" ]; then
+# 0. Explicit FATE_NATIVE_DRIVER override (unless forced to Node)
+if [ "$FORCE_NODE" != "1" ] && [ -n "$NATIVE_DRIVER" ]; then
+  if [ -x "$NATIVE_DRIVER" ]; then
+    exec "$NATIVE_DRIVER" run "$TARGET" "$@"
+  fi
+  echo "task/run.sh: FATE_NATIVE_DRIVER ($NATIVE_DRIVER) is not executable" >&2
+  if [ "$REQUIRE_NATIVE" = "1" ] || [ "$STRICT" = "1" ]; then
+    exit 3
+  fi
+fi
+
+# 1. Preferred path: verified native binary (zero Node, unless forced to Node)
+if [ "$FORCE_NODE" != "1" ] && [ -n "$NATIVE_BIN" ]; then
   NATIVE_STATUS=0
   check_native_freshness || NATIVE_STATUS=$?
   if [ "$NATIVE_STATUS" -eq 0 ]; then
@@ -351,14 +383,16 @@ if [ -n "$NATIVE_BIN" ]; then
   fi
 fi
 
-if [ "$REQUIRE_NATIVE" = "1" ]; then
+if [ "$FORCE_NODE" != "1" ] && [ "$REQUIRE_NATIVE" = "1" ]; then
   echo "task/run.sh: TERM_REQUIRE_NATIVE=1 requires a fresh host/native/term binary. Run: pnpm run make:native" >&2
   exit 3
 fi
 
 # 2. Fresh workspace host/line.js (preferred over an older global `term` on PATH)
 if [ -f "$ROOT/host/line.js" ] && command -v node >/dev/null 2>&1; then
-  if [ "$STRICT" = "1" ]; then
+  if [ "$FORCE_NODE" = "1" ]; then
+    exec node "$ROOT/host/line.js" run "$TARGET" "$@"
+  elif [ "$STRICT" = "1" ]; then
     check_node_freshness || exit $?
     exec node "$ROOT/host/line.js" run "$TARGET" "$@"
   elif [ "${NATIVE_STATUS:-0}" -eq 10 ] || check_node_freshness >/dev/null 2>&1; then

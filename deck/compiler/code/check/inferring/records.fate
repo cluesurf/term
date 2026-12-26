@@ -1,0 +1,2144 @@
+# Record and variant construction inference, lean field
+# unwrapping, and closure inference.
+
+load @fate/base/list
+  find list
+  find get
+  find contains
+
+load @fate/base/maybe
+  find maybe
+
+load @fate/base/text
+  find substring
+
+load @fate/compiler/parser/member-path
+  find is-mixed-member-path
+  find last-member-separator
+
+load @fate/compiler/compile/node
+  find type
+  find expression
+  find statement
+  find field-value
+  find unit-type
+  find unknown-type
+  find error-type
+  find with-type
+  find expression-span
+
+load @fate/compiler/compile/type-text
+  find show-type
+
+load @fate/compiler/check/scheme
+  find scheme
+  find env-undo-entry
+  find scoped-env-set
+  find restore-env-undo
+
+load @fate/compiler/check/type/relations
+  find substitute-value-expression
+  find substitute-type-value-args
+
+load ./state
+  find infer-state
+  find active-generics
+  find push-local-key
+  find restore-local-keys
+  find fresh-variable
+  find resolve-held
+  find unfold-held
+  find unify-at
+  find expect
+  find seed-given-type
+
+load ./support
+  find text-at
+  find say-hinted
+  find infer-dispatch
+  find arguments-of
+  find dispatch-infer-expression
+  find say
+  find inferred
+  find enum-holds
+  find inferred-of
+  find generics-of
+  find dispatch-infer-wanted
+  find fields-of
+  find is-contextual-expression
+  find try-coerce-mold-upcast
+  find is-dock-value
+  find is-uninhabited-empty-form
+  find resolve-deep
+  find plain-scheme
+  find dispatch-check-body
+  find function-of
+
+# ---- part 7's helpers ----
+# the field tables a lean construction's name may mean: every
+# enum's declaration of the variant, else the record form
+task lean-candidates, mark private
+  take st, like infer-state
+  take record-name, like text
+  like list
+    like hash
+      like text
+      like type
+
+  flex out, make list
+
+  case st.variant-enum.has(record-name)
+    case st.variant-fields-by-owner.has(record-name)
+      walk st.variant-fields-by-owner.get(record-name)
+        take table
+
+        out.push(table)
+
+    back out
+
+  case st.records.has(record-name)
+    out.push(st.records.get(record-name))
+
+  back out
+
+# whether any candidate declares a field of this name
+task candidates-declare, mark private
+  take candidates
+    like list
+      like hash
+        like text
+        like type
+  take name, like text
+  like boolean
+
+  walk candidates
+    take table
+
+    case table.has(name)
+      back true
+
+  back false
+
+# the types the candidates declare a field of this name as, in
+# their order
+task candidate-types, mark private
+  take candidates
+    like list
+      like hash
+        like text
+        like type
+  take name, like text
+  like list, like type
+
+  flex out, make list
+
+  walk candidates
+    take table
+
+    case table.has(name)
+      out.push(table.get(name))
+
+  back out
+
+# whether a declared type, seeded, is a list
+task seeds-a-list, mark private
+  take st, like infer-state
+  take given, like type
+  like boolean
+
+  flex no-generics, make hash
+
+  firm nested-value-32
+    seed-given-type
+      bind st
+      bind given
+      bind generics, no-generics
+
+  flex seeded, resolve-held(st, nested-value-32)
+
+  sift seeded
+    case array
+      back true
+    miss back false
+
+# A FIELD THAT TAKES ONE VALUE IS COMPLETE AFTER IT: some
+# candidate declares it, and none as a list. Seeded in order,
+# stopping at the first list, as the original's `every`
+task takes-one-value, mark private
+  take st, like infer-state
+  take candidates
+    like list
+      like hash
+        like text
+        like type
+  take name, like text
+  like boolean
+
+  flex held, candidate-types(candidates, name)
+
+  case is-equal(held.length, 0)
+    back false
+
+  walk held
+    take one
+
+    case seeds-a-list(st, one)
+      back false
+
+  back true
+
+# a field of a construction, made
+task field-of, mark private
+  take name, like text
+  take value, like expression
+  like field-value
+
+  back
+    make field-value
+      bind name
+      bind value
+
+# a list of fields with one position replaced
+task fields-with, mark private
+  take values, like list field-value
+  take at, like number
+  take value, like field-value
+  like list field-value
+
+  flex out, make list
+  flex index, 0
+
+  walk values
+    take one
+
+    fork
+      case is-equal(index, at)
+        out.push(value)
+      miss
+        out.push(one)
+
+    save index, add(index, 1)
+
+  back out
+
+# fields inserted at a position, as `splice(at, 0, ...)` does:
+# past the end, at the end
+task fields-spliced, mark private
+  take values, like list field-value
+  take at, like number
+  take inserted, like list field-value
+  like list field-value
+
+  flex out, make list
+  flex index, 0
+
+  walk values
+    take one
+
+    case is-equal(index, at)
+      walk inserted
+        take added
+
+        out.push(added)
+
+    out.push(one)
+
+    save index, add(index, 1)
+
+  case is-maximum(values.length, at)
+    walk inserted
+      take added
+
+      out.push(added)
+
+  back out
+
+# AN INLINE COMMA AFTER A BARE-WORD VALUE LEAVES THE NEXT
+# PROPERTY INSIDE IT, and this puts it back. `pair a <x>, b
+# true, c true` parses as `pair(a("x"), b(true,
+# c(true)))`: a comma pops ONE level and a bare word opens one.
+# The DECLARED form decides: a trailing item lifts out only when
+# its head names another field of this construction, the field
+# it leaves takes one value, and every label it carries names a
+# field here too. The swallow chains, so a field is lifted again
+# until nothing moves, and what came out is reached in turn
+task lean-fields-lifted, mark private
+  take st, like infer-state
+  take candidates
+    like list
+      like hash
+        like text
+        like type
+  take given, like list field-value
+  like list field-value
+
+  case is-equal(candidates.length, 0)
+    back given
+
+  flex out, given
+  flex i, 0
+
+  walk case, is-below(i, out.length)
+    flex going, true
+
+    walk case, going
+      save going, false
+      flex field, get(out, i)
+      flex field-name, field.name
+      flex held-value, field.value
+
+      sift held-value
+        case array
+          take items, name held-items
+          take span, name held-span
+
+          case is-minimum(held-items.length, 2)
+            firm condition-value-33
+              takes-one-value
+                bind st
+                bind candidates
+                bind name, field-name
+
+            case condition-value-33
+              flex last, get(held-items, subtract(held-items.length, 1))
+
+              sift last
+                case call
+                  take callee, name swallowed-callee
+                  take args, name swallowed-args
+                  take span, name swallowed-span
+                  take type, name swallowed-type
+                  take names, name swallowed-names
+
+                  sift swallowed-callee
+                    case variable
+                      take name, name swallowed-name
+
+                      case candidates-declare(candidates, swallowed-name)
+                        flex labels, make list
+
+                        walk swallowed-names
+                          take one
+
+                          labels.push(one)
+
+                        flex foreign, false
+
+                        walk labels
+                          take one
+
+                          case
+                            and
+                              is-present(one)
+                              not(candidates-declare(candidates, one))
+
+                            save foreign, true
+
+                        case not(foreign)
+                          flex carried, make list
+                          flex positional, make list
+                          flex at, 0
+
+                          walk swallowed-args
+                            take one
+
+                            flex label, text-at(labels, at)
+
+                            fork
+                              case is-present(label)
+                                carried.push(field-of(label, one))
+                              miss
+                                positional.push(one)
+
+                            save at, add(at, 1)
+
+                          flex popped, make list
+                          flex item-at, 0
+
+                          walk held-items
+                            take item
+
+                            case is-below(item-at, subtract(held-items.length, 1))
+                              popped.push(item)
+
+                            save item-at, add(item-at, 1)
+
+                          save held-value.items, popped
+
+                          save out
+                            fields-with(out, i, field-of(field-name, held-value))
+
+                          flex lifted-items
+                            make expression.array
+                              bind items, positional
+                              bind span, swallowed-span
+
+                          flex inserted, make list
+
+                          inserted.push field-of(swallowed-name, lifted-items)
+
+                          walk carried
+                            take one
+
+                            inserted.push(one)
+
+                          save out, fields-spliced(out, add(i, 1), inserted)
+                          save going, true
+
+                    miss flex nothing, 0
+
+                miss flex nothing, 0
+
+        miss flex nothing, 0
+
+    save i, add(i, 1)
+
+  back out
+
+# A PROPERTY HEAD GIVEN TWICE: a list field accumulates its
+# heads (by the declared type, never the count), and anything
+# else is refused, since the second would silently replace the
+# first. Either way the later heads go
+task lean-fields-merged, mark private
+  take st, like infer-state
+  take candidates
+    like list
+      like hash
+        like text
+        like type
+  take record-name, like text
+  take given, like list field-value
+  like list field-value
+
+  flex by-name, make hash
+  flex at, 0
+
+  walk given
+    take field
+
+    flex field-key, field.name
+    flex seen-at, make list
+
+    case by-name.has(field-key)
+      save seen-at, by-name.get(field-key)
+
+    seen-at.push(at)
+
+    save by-name.{field-key}, seen-at
+    save at, add(at, 1)
+
+  flex out, given
+  flex drop, make list
+
+  walk by-name.keys()
+    take name
+
+    flex positions, by-name.get(name)
+
+    case is-minimum(positions.length, 2)
+      flex declared, candidate-types(candidates, name)
+
+      # every declaration a list, seeded in order and stopping
+      # at the first that is not, as the original's `every`
+      flex listed, is-above(declared.length, 0)
+
+      walk declared
+        take one
+
+        case listed
+          save listed, seeds-a-list(st, one)
+
+      flex all-lists, true
+
+      walk positions
+        take position
+
+        flex position-field, get(out, position)
+        flex position-value, position-field.value
+
+        sift position-value
+          case array
+            flex nothing, 0
+          miss save all-lists, false
+
+      fork
+        case and(listed, all-lists)
+          flex first-at, get(positions, 0)
+          flex gathered, make list
+
+          walk positions
+            take position
+
+            flex gathered-field, get(out, position)
+            flex gathered-value, gathered-field.value
+
+            sift gathered-value
+              case array
+                take items, name gathered-items
+
+                walk gathered-items
+                  take item
+
+                  gathered.push(item)
+
+              miss flex nothing, 0
+
+          flex first-field, get(out, first-at)
+          flex first-value, first-field.value
+
+          sift first-value
+            case array
+              save first-value.items, gathered
+            miss flex nothing, 0
+
+          save out, fields-with(out, first-at, field-of(name, first-value))
+        miss
+          flex second-field, get(out, get(positions, 1))
+          flex second-value, second-field.value
+
+          say-hinted st
+            make type-mismatch
+            expression-span(second-value)
+            '"{name}" of "{record-name}" is given twice, and it is not a list, so the second would silently replace the first'
+            'give it once, or declare the field `like list` so the heads accumulate'
+
+      flex later-at, 0
+
+      walk positions
+        take position
+
+        case is-above(later-at, 0)
+          drop.push(position)
+
+        save later-at, add(later-at, 1)
+
+  case is-equal(drop.length, 0)
+    back out
+
+  flex kept, make list
+  save at, 0
+
+  walk out
+    take field
+
+    case not(contains(drop, at))
+      kept.push(field)
+
+    save at, add(at, 1)
+
+  back kept
+
+# the label a nested item names, `''` for any item that is not a
+# lean call of a bare name
+task nested-label, mark private
+  take item, like expression
+  like text
+
+  sift item
+    case call
+      take callee, name label-callee
+      take args, name label-args
+      take span, name label-span
+      take type, name label-type
+      take names, name label-names
+      take lean, name label-lean
+
+      case not(label-lean)
+        back ''
+
+      sift label-callee
+        case variable
+          take name, name label-name
+          back label-name
+        miss back ''
+
+    miss back ''
+
+# THE LEAN SURFACE: a lean construction's property heads read as
+# its fields (part 7). A field that came from a property head is
+# a list of that head's children. Where the declared field is
+# not a list, a one-item list is that item and more than one is
+# a diagnostic. By the DECLARED type and never by the count, so
+# a one-element list and a scalar stay different things. Three
+# passes, in the original's order: a property swallowed by an
+# inline comma lifted back out, a head given twice merged or
+# refused, and each field unwrapped. The construction comes back
+# with its lean mark dropped
+task unwrap-lean-fields-with
+  take dispatch, like infer-dispatch
+  take st, like infer-state
+  take node, like expression
+  take env, like hash text, scheme
+  like expression
+
+  sift node
+    case record
+      take name, name unwrapped-name
+      take fields, name unwrapped-fields
+      take span, name unwrapped-span
+      take type, name unwrapped-type
+      take positional, name unwrapped-positional
+      take function-free, name unwrapped-function-free
+      take lean, name unwrapped-lean
+
+      case not(unwrapped-lean)
+        back node
+
+      # every declaration of this variant, not just the last one
+      # read: where two enums declare the field they have to
+      # agree about being a list for the unwrap to be safe, and
+      # where neither declares the name it is left to the kernel
+      flex candidates, lean-candidates(st, unwrapped-name)
+
+      flex lifted
+        lean-fields-lifted
+          bind st
+          bind candidates
+          bind given, unwrapped-fields
+
+      flex merged
+        lean-fields-merged
+          bind st
+          bind candidates
+          bind record-name, unwrapped-name
+          bind given, lifted
+
+      flex settled, make list
+
+      walk merged
+        take field
+
+        settled.push
+          lean-field-settled-with
+            bind dispatch
+            bind st
+            bind candidates
+            bind record-name, unwrapped-name
+            bind field
+            bind env
+
+      save node.fields, settled
+      save node.lean, false
+
+      back node
+
+    miss back node
+
+# ONE FIELD OF A LEAN CONSTRUCTION SETTLED. A field declared as
+# a form with fields, given as heads that each name one of them,
+# is that form built (`at / a 10 / b 20` under a field
+# `like point`, lean-0018). A field every declaration makes a
+# list takes one child that is itself a list directly, its own
+# type telling the two apart. A field no declaration makes a
+# list is its one value, and more than one is refused.
+# Declarations that disagree leave it to the kernel
+task lean-field-settled-with
+  take dispatch, like infer-dispatch
+  take st, like infer-state
+  take candidates
+    like list
+      like hash
+        like text
+        like type
+  take record-name, like text
+  take field, like field-value
+  take env, like hash text, scheme
+  like field-value
+
+  flex field-name, field.name
+  flex seen, candidate-types(candidates, field-name)
+
+  case is-equal(seen.length, 0)
+    back field
+
+  flex settled-value, field.value
+  flex field-type, get(seen, 0)
+
+  sift field-type
+    case named
+      take name, name nested-form
+
+      sift settled-value
+        case array
+          take items, name nested-items
+          take span, name nested-span
+
+          case
+            and
+              is-above(nested-items.length, 0)
+              st.records.has(nested-form)
+
+            flex own, st.records.get(nested-form)
+            flex nested-labels, make list
+            flex all-named, true
+
+            walk nested-items
+              take item
+
+              flex label, nested-label(item)
+
+              case or(is-absent(label), not(own.has(label)))
+                save all-named, false
+
+              nested-labels.push(label)
+
+            case and(is-above(entry-count(own), 0), all-named)
+              flex nested-fields, make list
+              flex label-at, 0
+
+              walk nested-items
+                take item
+
+                flex item-args, arguments-of(item)
+
+                flex item-value
+                  make expression.array
+                    bind items, item-args
+                    bind span, expression-span(item)
+
+                nested-fields.push field-of(get(nested-labels, label-at), item-value)
+
+                save label-at, add(label-at, 1)
+
+              flex built
+                make expression.record
+                  bind name, nested-form
+                  bind fields, nested-fields
+                  bind span, nested-span
+                  bind function-free, true
+                  bind lean, true
+
+              firm nested-value-34
+                unwrap-lean-fields-with
+                  bind dispatch
+                  bind st
+                  bind node, built
+                  bind env
+
+              back field-of(field-name, nested-value-34)
+
+        miss flex nothing, 0
+
+    miss flex nothing, 0
+
+  sift settled-value
+    case array
+      take items, name settled-items
+      take span, name settled-span
+
+      flex listed, make list
+
+      walk seen
+        take one
+
+        listed.push(seeds-a-list(st, one))
+
+      case
+        and
+          contains(listed, true)
+          contains(listed, false)
+
+        back field
+
+      case get(listed, 0)
+        # a list field whose one child is itself a list takes
+        # that list directly (see arrange-arguments)
+        case is-equal(settled-items.length, 1)
+          flex item-found
+            dispatch-infer-expression(dispatch, st, get(settled-items, 0), env)
+
+          flex one-item, make list
+          one-item.push(item-found.node)
+
+          save settled-value.items, one-item
+          flex item-held, resolve-held(st, item-found.type)
+
+          sift item-held
+            case array
+              back field-of(field-name, item-found.node)
+            miss flex nothing, 0
+
+        back field-of(field-name, settled-value)
+
+      case is-equal(settled-items.length, 1)
+        back field-of(field-name, get(settled-items, 0))
+
+      case is-above(settled-items.length, 1)
+        say st
+          make type-mismatch
+          settled-span
+          '"{field-name}" of "{record-name}" takes one value, and this gives {settled-items.length}'
+
+      back field
+
+    miss back field
+
+# the enums that declare a variant, none written as an empty
+# list
+task owners-of, mark private
+  take st, like infer-state
+  take variant, like text
+  like list text
+
+  case st.variant-owners.has(variant)
+    back st.variant-owners.get(variant)
+
+  back make list
+
+# how many entries a hash holds
+task entry-count, mark private
+  take table
+    like hash
+      like text
+      like type
+  like number
+
+  flex count, 0
+
+  walk table.keys()
+    take key
+
+    save count, add(count, 1)
+
+  back count
+
+# A CASE FITS a construction when the fields given are its own
+# and include every one it requires: a `need false` field may be
+# left out
+task case-fits, mark private
+  take st, like infer-state
+  take owner, like text
+  take variant, like text
+  take given, like list text
+  like boolean
+
+  flex key, '{owner}/{variant}'
+
+  case not(st.case-fields.has(key))
+    back false
+
+  flex own, st.case-fields.get(key)
+
+  walk given
+    take one
+
+    case not(own.has(one))
+      back false
+
+  case st.case-required.has(key)
+    walk st.case-required.get(key)
+      take required
+
+      case not(contains(given, required))
+        flex required-is-maybe, false
+
+        case own.has(required)
+          save required-is-maybe, is-maybe-declared(own.get(required))
+
+        case not(required-is-maybe)
+          back false
+
+  back true
+
+task is-maybe-declared, mark private
+  take given, like type
+  like boolean
+
+  sift given
+    case named
+      take name, name named-name
+      back is-equal(named-name, 'maybe')
+    miss back false
+
+# A CONSTRUCTION. The qualified spelling is the same
+# construction: `make light/red` names the variant `red` of the
+# enum `light`, what `make red` names, the prefix there only to
+# pick a side when two enums share the constructor name. Where
+# the bare name is shared, the owner the prefix names is carried
+# as the choice (and kept on the node as `owner`, since a
+# construction is inferred again on a later pass, when its name
+# is already bare). The lean unwrap runs first, before the
+# overloaded-variant escape, so a property head never hands the
+# kernel a list where one value was declared
+task infer-record, mark private
+  take dispatch, like infer-dispatch
+  take st, like infer-state
+  take node, like expression
+  take env, like hash text, scheme
+  like inferred
+
+  back
+    infer-record-with-dispatch
+      bind dispatch
+      bind st
+      bind node
+      bind env
+      bind wanted, make none
+
+task infer-record-with-dispatch
+  take dispatch, like infer-dispatch
+  take st, like infer-state
+  take node, like expression
+  take env, like hash text, scheme
+  take wanted, like maybe, like type
+  like inferred
+
+  flex qualified, ''
+  flex is-lean, false
+
+  sift node
+    case record
+      take name, name record-name
+      take fields, name record-fields
+      take span, name record-span
+      take type, name record-type
+      take positional, name record-positional
+      take function-free, name record-function-free
+      take lean, name record-lean
+      take alias, name record-alias
+      take owner, name record-owner
+
+      save is-lean, record-lean
+      flex separator-index, last-member-separator(record-name)
+
+      case
+        and
+          is-above(separator-index, 0)
+          not(is-mixed-member-path(record-name))
+
+        flex written
+          substring
+            bind value, record-name
+            bind start-index, 0
+            bind end-index, separator-index
+
+        flex bare, substring(record-name, add(separator-index, 1))
+        flex owners, owners-of(st, bare)
+        flex owner-found, ''
+
+        firm written-holds-bare
+          enum-holds
+            bind st
+            bind enum-name, written
+            bind variant, bare
+
+        fork
+          case written-holds-bare
+            save owner-found, written
+          miss
+            firm condition-value-35
+              enum-holds
+                bind st
+                bind enum-name, '{written}__form'
+                bind variant, bare
+
+            case condition-value-35
+              save owner-found, '{written}__form'
+
+        case is-present(owner-found)
+          fork
+            case
+              and
+                is-equal(owners.length, 1)
+                is-equal(get(owners, 0), owner-found)
+
+              save node.name, bare
+
+              case is-equal(bare, 'void')
+                save qualified, owner-found
+                save node.owner, owner-found
+            miss
+              case contains(owners, owner-found)
+                save node.name, bare
+                save qualified, owner-found
+                save node.owner, owner-found
+
+      case is-absent(qualified)
+        save qualified, record-owner
+
+    miss flex nothing, 0
+
+  flex kept, node
+
+  case is-lean
+    save kept
+      unwrap-lean-fields-with
+        bind dispatch
+        bind st
+        bind node
+        bind env
+
+  back
+    infer-construction-with-dispatch
+      bind dispatch
+      bind st
+      bind node, kept
+      bind qualified
+      bind env
+      bind wanted
+
+# the construction typed: as its enum when it builds a variant,
+# as itself when it builds a record, its type arguments inferred
+# by unifying the field values against the declared field types
+task infer-construction, mark private
+  take dispatch, like infer-dispatch
+  take st, like infer-state
+  take node, like expression
+  take qualified, like text
+  take env, like hash text, scheme
+  like inferred
+
+  back
+    infer-construction-with-dispatch
+      bind dispatch
+      bind st
+      bind node
+      bind qualified
+      bind env
+      bind wanted, make none
+
+task infer-construction-with-dispatch, mark private
+  take dispatch, like infer-dispatch
+  take st, like infer-state
+  take node, like expression
+  take qualified, like text
+  take env, like hash text, scheme
+  take wanted, like maybe, like type
+  like inferred
+
+  sift node
+    case record
+      take name, name record-name
+      take fields, name record-fields
+      take span, name record-span
+      take type, name record-type
+      take positional, name record-positional
+      take base, name record-base
+
+      flex has-base, false
+
+      sift record-base
+        case some
+          save has-base, true
+        case none
+          save has-base, false
+
+      flex positional-count, 0
+
+      walk record-positional
+        take pos-one
+
+        save positional-count, add(positional-count, 1)
+
+      flex owners, owners-of(st, record-name)
+      flex given, make list
+
+      walk record-fields
+        take field
+
+        given.push(field.name)
+
+      flex fitting, make list
+
+      walk owners
+        take owner
+
+        firm condition-value-36
+          case-fits
+            bind st
+            bind owner
+            bind variant, record-name
+            bind given
+
+        case condition-value-36
+          fitting.push(owner)
+
+      flex chosen, qualified
+
+      # a field-less bare `make void` is the built-in void value
+      # unless explicitly qualified (`make tir-type.void`) or
+      # contextually expected to be a sum form declaring
+      # `case void` (e.g. `back make void` in a task returning
+      # `like find-value`)
+      flex is-bare-void
+        and
+          is-equal(record-name, 'void')
+          is-equal(record-fields.length, 0)
+          is-equal(positional-count, 0)
+
+      # bidirectional contextual disambiguation: when a bare
+      # variant constructor is declared by multiple sum forms
+      # (or is bare `make void` with any sum form declaring
+      # `case void`), consult the expected `type/named` to pick
+      # the exact owning form before checking fields
+      case
+        and
+          is-absent(chosen)
+          or
+            is-above(owners.length, 1)
+            and is-bare-void, is-above(owners.length, 0)
+
+        sift wanted
+          case some
+            take wanted-raw
+
+            flex resolved-wanted, unfold-held(st, resolve-held(st, wanted-raw))
+
+            sift resolved-wanted
+              case named
+                take name, name wanted-form-name
+
+                fork
+                  case contains(owners, wanted-form-name)
+                    save chosen, wanted-form-name
+                    save node.owner, wanted-form-name
+                  miss
+                    flex suffixed-form, '{wanted-form-name}__form'
+
+                    case contains(owners, suffixed-form)
+                      save chosen, suffixed-form
+                      save node.owner, suffixed-form
+
+              miss save chosen, chosen
+
+          case none
+            save chosen, chosen
+
+      flex native-void, and(is-bare-void, is-absent(chosen))
+
+      case
+        and
+          not(native-void)
+          is-absent(chosen)
+          is-above(owners.length, 1)
+          is-equal(fitting.length, 1)
+
+        save chosen, get(fitting, 0)
+
+      # fail closed when `base` spread is used on non-struct
+      # forms, native collections (`hash`/`list`/`void`), or
+      # union variants
+      case has-base
+        flex is-struct-record
+          and
+            st.records.has(record-name)
+            is-absent(chosen)
+            not(st.variant-enum.has(record-name))
+            is-unequal(record-name, 'hash')
+            is-unequal(record-name, 'list')
+            is-unequal(record-name, 'void')
+
+        case not(is-struct-record)
+          sift record-base
+            case some
+              take invalid-base-expression
+
+              flex invalid-base-found
+                dispatch-infer-expression
+                  bind dispatch
+                  bind st
+                  bind node, invalid-base-expression
+                  bind env
+
+              save node.base, make some, invalid-base-found.node
+
+            case none
+              flex nothing, 0
+
+          flex invalid-fields, make list
+
+          walk record-fields
+            take field
+
+            flex field-found
+              dispatch-infer-expression
+                bind dispatch
+                bind st
+                bind node, field.value
+                bind env
+
+            save field.value, field-found.node
+
+            invalid-fields.push(field)
+
+          save node.fields, invalid-fields
+
+          fork
+            case
+              or
+                is-present(chosen)
+                st.variant-enum.has(record-name)
+                is-above(owners.length, 0)
+
+              say-hinted st
+                make type-mismatch
+                record-span
+                '`base` spread update is only supported on record forms, not union case "{record-name}"'
+                'construct the case explicitly with `bind` fields instead of `base`'
+            miss
+              say-hinted st
+                make type-mismatch
+                record-span
+                '`base` spread update is only supported on declared record forms, not "{record-name}"'
+                'use `base` with a record `form` whose fields are declared with `link`'
+
+          flex poisoned-spread, error-type()
+          back inferred-of(poisoned-spread, with-type(node, poisoned-spread))
+
+      # an OVERLOADED variant constructor (a name more than one
+      # enum declares) its fields and context do not settle: the
+      # values are inferred for their own sake and the
+      # construction left open, for the position to decide and
+      # the kernel to verify
+      case
+        and
+          not(native-void)
+          is-above(owners.length, 1)
+          is-absent(chosen)
+
+        flex open-fields, make list
+
+        walk record-fields
+          take field
+
+          flex value-found
+            dispatch-infer-expression
+              bind dispatch
+              bind st
+              bind node, field.value
+              bind env
+
+          save field.value, value-found.node
+
+          open-fields.push(field)
+
+        save node.fields, open-fields
+        flex found-type, fresh-variable(st)
+
+        back inferred-of(found-type, with-type(node, found-type))
+
+      # a field-less `make hash` / `make list` (or unqualified
+      # non-contextual `make void`) is the native map / list /
+      # void whatever variants the program declares
+      flex native-empty
+        or
+          native-void
+          and
+            or
+              is-equal(record-name, 'hash')
+              is-equal(record-name, 'list')
+            is-equal(record-fields.length, 0)
+
+      flex enum-name, record-name
+
+      case not(native-empty)
+        fork
+          case is-present(chosen)
+            save enum-name, chosen
+          miss
+            case st.variant-enum.has(record-name)
+              save enum-name, st.variant-enum.get(record-name)
+
+      flex params, generics-of(st, enum-name)
+      flex by-generic, make hash
+      flex args, make list
+
+      walk params
+        take param
+
+        flex variable, fresh-variable(st)
+        save by-generic.{param}, variable
+
+        args.push(variable)
+
+      # pre-seed form generic parameters from an expected
+      # `type/named` of the same form so nested closures and
+      # overloaded variants inside fields receive concrete types
+      sift wanted
+        case some
+          take wanted-raw
+
+          flex resolved-wanted, unfold-held(st, resolve-held(st, wanted-raw))
+
+          sift resolved-wanted
+            case named
+              take name, name wanted-form-name
+              take args, name wanted-type-args
+
+              case is-equal(wanted-form-name, enum-name)
+                flex type-arg-index, 0
+
+                walk wanted-type-args
+                  take wanted-type-arg
+
+                  case is-below(type-arg-index, args.length)
+                    unify-at st, get(args, type-arg-index), wanted-type-arg, record-span
+
+                  save type-arg-index, add(type-arg-index, 1)
+
+            miss save enum-name, enum-name
+
+        case none
+          save enum-name, enum-name
+
+      # unify explicit inline type arguments on the construction
+      # itself (for example `make none text` carrying
+      # `type.named('maybe', [text])`)
+      sift record-type
+        case some
+          take explicit-record-type
+
+          flex resolved-explicit
+            unfold-held st
+              resolve-held st
+                seed-given-type(st, explicit-record-type, active-generics(st))
+
+          sift resolved-explicit
+            case named
+              take name, name explicit-form-name
+              take args, name explicit-type-args
+
+              case is-equal(explicit-form-name, enum-name)
+                flex explicit-arg-index, 0
+
+                walk explicit-type-args
+                  take explicit-type-arg
+
+                  case is-below(explicit-arg-index, args.length)
+                    unify-at st
+                      get(args, explicit-arg-index)
+                      explicit-type-arg
+                      record-span
+
+                  save explicit-arg-index, add(explicit-arg-index, 1)
+
+            miss flex nothing, 0
+
+        case none
+          flex nothing, 0
+
+      # unify record spread `base` source against
+      # `enum-name<args>` before checking override fields so
+      # generic type arguments flow from `base` into overrides
+      sift record-base
+        case some
+          take base-expression
+
+          flex expected-base-type
+            make type.named
+              bind name, enum-name
+              bind args
+
+          flex base-found
+            dispatch-infer-wanted dispatch
+              st
+              base-expression
+              make some, expected-base-type
+              env
+
+          save node.base, make some, base-found.node
+
+          expect st
+            base-found.type
+            expected-base-type
+            expression-span(base-found.node)
+            'record spread base'
+
+        case none
+          flex nothing, 0
+
+      flex declared, make none
+
+      case not(native-empty)
+        fork
+          case is-present(chosen)
+            save declared, fields-of(st.case-fields, '{chosen}/{record-name}')
+          miss
+            fork
+              case st.variant-enum.has(record-name)
+                save declared, fields-of(st.variant-fields, record-name)
+              miss
+                save declared, fields-of(st.records, record-name)
+
+      flex field-value-bindings, make hash
+
+      walk record-fields
+        take bound-field
+
+        save field-value-bindings.{bound-field.name}, bound-field.value
+
+      flex fields-out, make list
+
+      walk record-fields
+        take field
+
+        # pass contextual field type into closures, overloaded
+        # variants, collections, and conditionals
+        flex field-wanted, make none
+
+        case is-contextual-expression(field.value)
+          sift declared
+            case some
+              take wanted-fields
+
+              case wanted-fields.has(field.name)
+                flex seeded-field
+                  substitute-type-value-args
+                    seed-given-type(st, wanted-fields.get(field.name), by-generic)
+                    field-value-bindings
+
+                save field-wanted, make some, seeded-field
+
+            case none
+              flex nothing, 0
+
+        flex value-found
+          dispatch-infer-wanted
+            bind dispatch
+            bind st
+            bind node, field.value
+            bind wanted, field-wanted
+            bind env
+
+        save field.value, value-found.node
+        flex value-span, expression-span(value-found.node)
+
+        sift declared
+          case some
+            take declared-fields
+
+            fork
+              case declared-fields.has(field.name)
+                sift field-wanted
+                  case some
+                    take seeded
+
+                    firm checked-value-37
+                      try-coerce-mold-upcast
+                        bind st
+                        bind expr-node, value-found.node
+                        bind actual-type, value-found.type
+                        bind expected-type, seeded
+                        bind where, value-span
+
+                    sift checked-value-37
+                      case some
+                        take upcast
+                        save field.value, upcast
+
+                      case none
+                        case
+                          not
+                            is-dock-value
+                              bind st
+                              bind env
+                              bind node, value-found.node
+                              bind given, value-found.type
+
+                          expect
+                            bind st
+                            bind actual, value-found.type
+                            bind wanted, seeded
+                            bind at, value-span
+                            bind what, 'field value'
+
+                  case none
+                    flex seeded
+                      substitute-type-value-args
+                        seed-given-type(st, declared-fields.get(field.name), by-generic)
+                        field-value-bindings
+
+                    firm checked-value-38
+                      try-coerce-mold-upcast
+                        bind st
+                        bind expr-node, value-found.node
+                        bind actual-type, value-found.type
+                        bind expected-type, seeded
+                        bind where, value-span
+
+                    sift checked-value-38
+                      case some
+                        take upcast
+                        save field.value, upcast
+
+                      case none
+                        case
+                          not
+                            is-dock-value
+                              bind st
+                              bind env
+                              bind node, value-found.node
+                              bind given, value-found.type
+
+                          expect
+                            bind st
+                            bind actual, value-found.type
+                            bind wanted, seeded
+                            bind at, value-span
+                            bind what, 'field value'
+              miss
+                # A FIELD THE FORM DOES NOT DECLARE: a
+                # construction knows its own fields, so this is
+                # decidable here
+                flex twice, 0
+
+                case st.declared-twice.has(record-name)
+                  save twice, st.declared-twice.get(record-name)
+
+                flex by-owner, 0
+
+                case st.variant-fields-by-owner.has(record-name)
+                  flex declarations, st.variant-fields-by-owner.get(record-name)
+                  save by-owner, declarations.length
+
+                case
+                  and
+                    is-above(entry-count(declared-fields), 0)
+                    is-below(twice, 2)
+                    is-below(by-owner, 2)
+
+                  flex field-names, make list
+
+                  walk declared-fields.keys()
+                    take declared-name
+
+                    field-names.push(declared-name)
+
+                  flex separator, ', '
+                  flex listed, field-names.join(separator)
+
+                  say-hinted st
+                    make unknown-name
+                    value-span
+                    '"{record-name}" has no field "{field.name}"'
+                    'its fields are {listed}. An inline construction stays open after a comma, so a property meant for the enclosing form has to start its own line'
+
+                # also report unknown fields when contextual
+                # disambiguation selected an exact owner
+                case
+                  and
+                    is-above(entry-count(declared-fields), 0)
+                    is-present(chosen)
+                    is-minimum(by-owner, 2)
+
+                  flex field-names, make list
+
+                  walk declared-fields.keys()
+                    take declared-name
+
+                    field-names.push(declared-name)
+
+                  flex separator, ', '
+                  flex listed, field-names.join(separator)
+
+                  say-hinted st
+                    make unknown-name
+                    value-span
+                    '"{chosen}/{record-name}" has no field "{field.name}"'
+                    'its fields are {listed}'
+
+          case none
+            flex nothing, 0
+
+        fields-out.push(field)
+
+      save node.fields, fields-out
+
+      # missing required fields on unambiguous record or variant
+      # constructions (skipping native empty, positional, spread
+      # updates with `base`, duplicate/overloaded, stub/empty,
+      # optional, defaulted, and maybe-typed fields)
+      case
+        and
+          not(native-empty)
+          is-equal(positional-count, 0)
+          not(has-base)
+
+        sift declared
+          case some
+            take declared-fields
+
+            flex req-key, ''
+
+            fork
+              case is-present(chosen)
+                save req-key, '{chosen}/{record-name}'
+              miss
+                fork
+                  case st.variant-enum.has(record-name)
+                    flex req-owners, 0
+
+                    case st.variant-fields-by-owner.has(record-name)
+                      flex req-decls, st.variant-fields-by-owner.get(record-name)
+                      save req-owners, req-decls.length
+
+                    case is-below(req-owners, 2)
+                      flex req-owner, st.variant-enum.get(record-name)
+                      save req-key, '{req-owner}/{record-name}'
+                  miss
+                    flex req-twice, 0
+
+                    case st.declared-twice.has(record-name)
+                      save req-twice, st.declared-twice.get(record-name)
+
+                    case is-below(req-twice, 2)
+                      save req-key, record-name
+
+            case
+              and
+                is-above(entry-count(declared-fields), 0)
+                is-present(req-key)
+                st.case-required.has(req-key)
+
+              flex missing-fields, make list
+              flex synthesized-maybe, false
+
+              walk st.case-required.get(req-key)
+                take req-field
+
+                case not(contains(given, req-field))
+                  flex req-is-maybe, false
+
+                  case declared-fields.has(req-field)
+                    save req-is-maybe, is-maybe-declared(declared-fields.get(req-field))
+
+                  fork
+                    case req-is-maybe
+                      flex seeded-maybe
+                        substitute-type-value-args
+                          seed-given-type(st, declared-fields.get(req-field), by-generic)
+                          field-value-bindings
+
+                      flex synthesized-none
+                        make expression.record
+                          bind name, 'none'
+                          bind owner, 'maybe'
+                          bind fields, make list
+                          bind function-free, true
+                          bind type, make some, seeded-maybe
+                          bind span, record-span
+
+                      flex synthesized-field
+                        make field-value
+                          bind name, req-field
+                          bind value, synthesized-none
+
+                      fields-out.push(synthesized-field)
+
+                      save synthesized-maybe, true
+                    miss
+                      missing-fields.push('"{req-field}"')
+
+              case synthesized-maybe
+                save node.fields, fields-out
+
+              case is-above(missing-fields.length, 0)
+                flex missing-sep, ', '
+                flex missing-listed, missing-fields.join(missing-sep)
+
+                say-hinted st
+                  make type-mismatch
+                  record-span
+                  '"{record-name}" is missing required field(s) {missing-listed}'
+                  'provide the missing field(s) with `bind`, or mark them `need false` or give a `fall` default'
+
+          case none
+            flex nothing, 0
+
+      case is-equal(enum-name, 'hash')
+        flex key-type, fresh-variable(st)
+        flex value-type, fresh-variable(st)
+
+        sift record-type
+          case some
+            take explicit-hash-raw
+
+            flex resolved-explicit-hash
+              unfold-held st
+                resolve-held st
+                  seed-given-type(st, explicit-hash-raw, active-generics(st))
+
+            sift resolved-explicit-hash
+              case map
+                take key, name explicit-hash-key
+                take value, name explicit-hash-value
+
+                save key-type, explicit-hash-key
+                save value-type, explicit-hash-value
+
+              miss flex nothing, 0
+
+          case none
+            flex nothing, 0
+
+        sift wanted
+          case some
+            take wanted-raw
+
+            flex resolved-hash, unfold-held(st, resolve-held(st, wanted-raw))
+
+            sift resolved-hash
+              case map
+                take key, name wanted-key
+                take value, name wanted-value
+
+                unify-at(st, key-type, resolve-held(st, wanted-key), record-span)
+                unify-at(st, value-type, resolve-held(st, wanted-value), record-span)
+
+              miss save key-type, key-type
+
+          case none
+            save key-type, key-type
+
+        flex found-type
+          make type.map
+            bind key, resolve-held(st, key-type)
+            bind value, resolve-held(st, value-type)
+
+        back inferred-of(found-type, with-type(node, found-type))
+
+      case is-equal(enum-name, 'list')
+        flex element-type, fresh-variable(st)
+
+        sift record-type
+          case some
+            take explicit-list-raw
+
+            flex resolved-explicit-list
+              unfold-held st
+                resolve-held st
+                  seed-given-type(st, explicit-list-raw, active-generics(st))
+
+            sift resolved-explicit-list
+              case array
+                take element, name explicit-list-element
+                save element-type, explicit-list-element
+              miss flex nothing, 0
+
+          case none
+            flex nothing, 0
+
+        sift wanted
+          case some
+            take wanted-raw
+
+            flex resolved-list, unfold-held(st, resolve-held(st, wanted-raw))
+
+            sift resolved-list
+              case array
+                take wanted-element
+                unify-at st, element-type, resolve-held(st, wanted-element), record-span
+              miss save element-type, element-type
+
+          case none
+            save element-type, element-type
+
+        flex found-type
+          make type.array
+            bind element, resolve-held(st, element-type)
+
+        back inferred-of(found-type, with-type(node, found-type))
+
+      case
+        and
+          not(native-empty)
+          is-absent(chosen)
+          not(st.variant-enum.has(record-name))
+          is-uninhabited-empty-form(st, record-name)
+
+        say-hinted st
+          make type-mismatch
+          record-span
+          'cannot construct uninhabited empty proposition form "{record-name}"'
+          'an empty `mark hold` form has no constructors; remove `mark hold` for an inhabited unit record'
+
+        flex poisoned-empty, error-type()
+        back inferred-of(poisoned-empty, with-type(node, poisoned-empty))
+
+      flex found-type
+        make type.named
+          bind name, enum-name
+          bind args
+
+      flex variant-index-key, '{enum-name}/{record-name}'
+
+      case st.variant-index-values.has(variant-index-key)
+        flex evaluated-indices, make list
+
+        walk st.variant-index-values.get(variant-index-key)
+          take index-expression
+
+          evaluated-indices.push
+            substitute-value-expression(index-expression, field-value-bindings)
+
+        sift found-type
+          case named
+            case is-above(evaluated-indices.length, 0)
+              save found-type.value-args, evaluated-indices
+          miss save found-type, found-type
+
+      back inferred-of(found-type, with-type(node, found-type))
+
+    miss
+      back
+        dispatch-infer-expression
+          bind dispatch
+          bind st
+          bind node
+          bind env
+
+# whether a closure body contains any valued `return` or `throw`
+# (at its own nesting, not inside nested closures)
+task closure-returns-or-throws, mark private
+  take stmts, like list statement
+  like boolean
+
+  walk stmts
+    take s
+
+    sift s
+      case return
+        take value
+
+        sift value
+          case some
+            back true
+          case none
+            turn next
+
+      case throw
+        back true
+
+      case if
+        take branches
+        take otherwise
+
+        walk branches
+          take br
+
+          case closure-returns-or-throws(br.body)
+            back true
+
+        sift otherwise
+          case some
+            take ob
+
+            case closure-returns-or-throws(ob)
+              back true
+
+          case none
+            turn next
+
+      case match
+        take cases
+        take otherwise
+
+        walk cases
+          take arm
+
+          case closure-returns-or-throws(arm.body)
+            back true
+
+        sift otherwise
+          case some
+            take ob
+
+            case closure-returns-or-throws(ob)
+              back true
+
+          case none
+            turn next
+
+      case while
+        take body
+
+        case closure-returns-or-throws(body)
+          back true
+
+      case for-each
+        take body
+
+        case closure-returns-or-throws(body)
+          back true
+
+      case guard
+        take body
+        take catches
+        take finally
+
+        case closure-returns-or-throws(body)
+          back true
+
+        walk catches
+          take clause
+
+          case closure-returns-or-throws(clause.body)
+            back true
+
+        sift finally
+          case some
+            take finally-body
+
+            case closure-returns-or-throws(finally-body)
+              back true
+
+          case none
+            turn next
+
+      miss turn next
+
+  back false
+
+# a closure: its body checked with the parameters in scope, as a
+# control-flow scope of its own (a `walk` around the literal
+# does not make `turn next` legal inside it), typed as a task
+task infer-closure, mark private
+  take dispatch, like infer-dispatch
+  take st, like infer-state
+  take node, like expression
+  take env, like hash text, scheme
+  like inferred
+
+  back
+    infer-closure-with-dispatch
+      bind dispatch
+      bind st
+      bind node
+      bind env
+      bind wanted, make none
+
+# bidirectional closure inference: when an expected function
+# type is known from a call parameter, binding annotation,
+# field, or return type, push each expected parameter type (and
+# return type when the body returns) into the closure before
+# checking its body
+task infer-closure-with-dispatch
+  take dispatch, like infer-dispatch
+  take st, like infer-state
+  take node, like expression
+  take env, like hash text, scheme
+  take wanted, like maybe, like type
+  like inferred
+
+  sift node
+    case closure
+      take params, name closure-params
+      take body, name closure-body
+      take result, name closure-result
+      take async, name closure-async
+
+      flex expected-parameters, make list
+      flex expected-result, make none
+
+      sift wanted
+        case some
+          take wanted-raw
+
+          flex resolved-wanted, unfold-held(st, resolve-held(st, wanted-raw))
+
+          sift resolved-wanted
+            case function
+              take params, name wanted-function-parameters
+              take result, name wanted-function-result
+
+              walk wanted-function-parameters
+                take wanted-parameter
+
+                expected-parameters.push(wanted-parameter)
+
+              save expected-result, make some, wanted-function-result
+
+            miss save expected-result, make none
+
+        case none
+          save expected-result, make none
+
+      flex generics, active-generics(st)
+
+      flex closure-undo, like list env-undo-entry
+        make list
+
+      firm closure-local-mark, st.local-keys.length
+      flex params, make list
+      flex params-out, make list
+      flex parameter-index, 0
+      flex closure-has-rest, false
+
+      walk closure-params
+        take param
+
+        flex param-type, fresh-variable(st)
+        flex has-concrete-param-type, false
+
+        sift param.type
+          case some
+            take written
+
+            flex free-parameter, false
+
+            sift written
+              case unknown
+                take free, name written-free
+                save free-parameter, written-free
+              miss save free-parameter, false
+
+            fork
+              case
+                and
+                  free-parameter
+                  is-below(parameter-index, expected-parameters.length)
+
+                flex contextual-parameter
+                  resolve-deep(st, get(expected-parameters, parameter-index))
+
+                save param-type, contextual-parameter
+                save param.type, make some, contextual-parameter
+                save has-concrete-param-type, true
+              miss
+                save param-type
+                  seed-given-type
+                    bind st
+                    bind given, written
+                    bind generics
+
+                save has-concrete-param-type, true
+
+          case none
+            case is-below(parameter-index, expected-parameters.length)
+              flex contextual-parameter
+                resolve-deep(st, get(expected-parameters, parameter-index))
+
+              save param-type, contextual-parameter
+              save param.type, make some, contextual-parameter
+              save has-concrete-param-type, true
+
+        case param.rest
+          flex rest-valid, true
+
+          case is-unequal(add(parameter-index, 1), closure-params.length)
+            save rest-valid, false
+
+            say st
+              make type-mismatch
+              expression-span(node)
+              '"mark rest" parameter "{param.name}" must be the final parameter'
+
+          fork
+            case not(has-concrete-param-type)
+              save rest-valid, false
+
+              say st
+                make type-mismatch
+                expression-span(node)
+                '"mark rest" parameter "{param.name}" must declare a list type, such as "like list, like number"'
+            miss
+              flex resolved-rest, unfold-held(st, resolve-held(st, param-type))
+
+              sift resolved-rest
+                case array
+                  flex valid-closure-rest, true
+
+                miss
+                  save rest-valid, false
+
+                  say st
+                    make type-mismatch
+                    expression-span(node)
+                    '"mark rest" parameter "{param.name}" must have a list type, found {show-type(resolved-rest)}'
+
+          case rest-valid
+            save closure-has-rest, true
+
+        params.push(param-type)
+        params-out.push(param)
+
+        scoped-env-set env
+          closure-undo
+          param.name
+          plain-scheme(st, param-type)
+
+        push-local-key(st, param.name)
+
+        save parameter-index, add(parameter-index, 1)
+
+      save node.params, params-out
+      flex outer-depth, st.loop-depth
+      flex outer-labels, st.loop-labels
+      flex outer-narrowing, st.narrowing
+      flex outer-type-narrowing, st.type-narrowing
+      save st.loop-depth, 0
+      save st.loop-labels, make list
+      save st.narrowing, make hash
+      save st.type-narrowing, make hash
+      flex body-result, fresh-variable(st)
+      flex declared-result, false
+
+      sift closure-result
+        case some
+          take written-result
+
+          save body-result
+            seed-given-type
+              bind st
+              bind given, written-result
+              bind generics
+
+          save declared-result, true
+
+        case none
+          case closure-returns-or-throws(closure-body)
+            sift expected-result
+              case some
+                take contextual-result
+                save body-result, resolve-deep(st, contextual-result)
+              case none
+                save declared-result, false
+
+      flex checked
+        dispatch-check-body
+          bind dispatch
+          bind st
+          bind body, closure-body
+          bind env
+          bind result, body-result
+
+      restore-env-undo(env, closure-undo)
+      restore-local-keys(st, closure-local-mark)
+
+      save node.body, checked
+      save st.loop-depth, outer-depth
+      save st.loop-labels, outer-labels
+      save st.narrowing, outer-narrowing
+      save st.type-narrowing, outer-type-narrowing
+
+      case
+        and
+          not(declared-result)
+          not(closure-returns-or-throws(checked))
+
+        sift resolve-held(st, body-result)
+          case variable
+            unify-at(st, body-result, unit-type(), expression-span(node))
+          miss flex nothing, 0
+
+      flex found-type, function-of(params, body-result)
+
+      case closure-has-rest
+        sift found-type
+          case function
+            save found-type.rest, true
+          miss flex nothing, 0
+
+      case closure-async
+        sift found-type
+          case function
+            flex async-effects, make list
+            async-effects.push('async')
+
+            save found-type.effects, async-effects
+
+          miss flex nothing, 0
+
+      back inferred-of(found-type, with-type(node, found-type))
+
+    miss back inferred-of(unknown-type(), node)

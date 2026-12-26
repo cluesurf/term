@@ -1,0 +1,1358 @@
+# Content-addressed per-module Rust emit cache for native CLI
+# and module builds (`--emit-cache <dir>`, `--no-emit-cache`).
+#
+# Computes deterministic SHA-256 cache keys over:
+#   (compiler-digest, module-source-bytes, direct-dependency
+#    interface and source hashes, rust-target-flags)
+#
+# Stores emitted `.rs` objects and sidecar metadata atomically
+# under `<cache-dir>/objects/<shard>/<key>.rs` and full closure
+# manifests under `<cache-dir>/manifests/<closure-key>.json`,
+# materializing cache hits via hardlink (with copy fallback) in
+# milliseconds with byte-for-byte parity against
+# `--no-emit-cache`.
+
+load @fate/base/bytes
+  find length, name bytes-length
+
+load @fate/base/cryptography/digest
+  find digest-sha256-bytes-text
+  find digest-sha256-text
+
+load @fate/base/environment
+  find has-variable
+  find variable
+
+load @fate/base/file/blocking
+  find exists, name path-exists
+  find list, name list-directory
+  find read, name read-file
+  find read-bytes
+  find rename-path
+  find write-path
+
+load @fate/base/file/copy
+  find copy-path
+
+load @fate/base/file/create
+  find make-folder
+
+load @fate/base/file/link
+  find make, name make-link
+
+load @fate/base/file/remove
+  find remove-all
+
+load @fate/base/hash
+  find hash
+
+load @fate/base/json
+  find array-item
+  find array-size
+  find as-text
+  find field-text
+  find from-text
+  find get-field
+  find is-array
+  find is-object
+  find make-array
+  find make-object
+  find parse, name json-parse
+  find push-item
+  find set-field
+
+load @fate/base/json/indent
+  find stringify-indented
+
+load @fate/base/list
+  find list
+
+load @fate/base/ordering
+  find from-texts
+
+load @fate/base/path
+  find directory, name path-directory
+  find join, name path-join
+  find relative-path
+  find resolve-path
+
+load @fate/base/process/current
+  find read, name read-current-process
+
+load @fate/base/text
+  find contains, name text-contains
+  find ends-with
+  find index-of
+  find replace-all
+  find split
+  find starts-with
+  find substring
+  find to-lower-case
+  find trim
+
+load @fate/base/text/unicode
+  find rune-to-text
+
+load @fate/base/uuid
+  find version4
+
+# Resolved emit cache configuration for one native build or emit
+# run.
+form emit-cache-configuration
+  link enabled, like boolean
+  link directory, like text
+
+# One `.fate` module discovered while walking an entry import
+# closure.
+form fate-module-entry
+  link relative-path, like text
+  link absolute-path, like text
+  link source-hash, like text
+  link interface-hash, like text
+  link byte-size, like number
+  link direct-dependencies, like list text
+  link cache-key, like text
+
+# Full scanned `.fate` import closure with deterministic
+# per-module and closure keys.
+form fate-closure-fingerprint
+  link entry-relative, like text
+  link compiler-digest, like text
+  link target-flags, like text
+  link key, like text
+  link modules, like list fate-module-entry
+  link module-key-by-path, like hash text, text
+
+# One cached file recorded inside a closure manifest.
+form cached-artifact-entry
+  link relative-path, like text
+  link object-key, like text
+  link sha256, like text
+  link extension, like text
+
+# Outcome of probing the emit cache for a closure.
+form emit-cache-probe-result
+  link hit, like boolean
+  link hits, like number
+  link misses, like number
+  link native-tasks, like list text
+  link forwarded-tasks, like list text
+  link forwarded, like list text
+  link workspace-members, like list text
+
+# Summary returned after populating the emit cache from an
+# emitted crate.
+form emit-cache-populate-result
+  link hits, like number
+  link misses, like number
+  link stored-files, like number
+
+# Resolves emit cache directory and enabled state from CLI flags
+# and env vars.
+task resolve-emit-cache-configuration
+  take repository-root, like text
+  take caller-directory, like text
+  take requested-directory, like text
+  take no-emit-cache, like boolean
+  like emit-cache-configuration
+
+  case no-emit-cache
+    back
+      make emit-cache-configuration
+        bind enabled, false
+        bind directory, ''
+
+  case has-variable('FATE_NO_EMIT_CACHE')
+    firm disabled-flag, to-lower-case(trim(variable('FATE_NO_EMIT_CACHE')))
+
+    case
+      or
+        is-same(disabled-flag, '1')
+        is-same(disabled-flag, 'true')
+
+      back
+        make emit-cache-configuration
+          bind enabled, false
+          bind directory, ''
+
+  firm explicit-directory, requested-directory.trim()
+
+  case is-present(explicit-directory)
+    back
+      make emit-cache-configuration
+        bind enabled, true
+        bind directory, resolve-path(caller-directory, explicit-directory)
+
+  case has-variable('FATE_RUST_EMIT_CACHE')
+    firm environment-directory, trim(variable('FATE_RUST_EMIT_CACHE'))
+    firm lowered, to-lower-case(environment-directory)
+
+    case
+      or
+        is-same(lowered, '0')
+        is-same(lowered, 'false')
+        is-same(lowered, 'off')
+
+      back
+        make emit-cache-configuration
+          bind enabled, false
+          bind directory, ''
+
+    case is-present(environment-directory)
+      back
+        make emit-cache-configuration
+          bind enabled, true
+          bind directory, resolve-path(caller-directory, environment-directory)
+
+  firm default-directory
+    path-join(repository-root, '.base/@fate/code/rust-emit-cache')
+
+  back
+    make emit-cache-configuration
+      bind enabled, true
+      bind directory, default-directory
+
+# Computes a deterministic compiler digest from compiler
+# artifact hash, stdlib Cargo.lock, and optional toolchain
+# channel.
+task compute-compiler-emit-digest
+  take repository-root, like text
+  take builder-artifact-hash, like text
+  take toolchain, like text
+  like text
+
+  firm lock-path
+    path-join(repository-root, 'deck/base/code/native/rust/Cargo.lock')
+
+  flex lock-hash, ''
+
+  case path-exists(lock-path)
+    risk
+      save lock-hash, digest-sha256-bytes-text(read-bytes(lock-path))
+
+      hook halt
+        take ignored-problem
+
+        save lock-hash, ''
+
+  firm payload-lines, like list text
+    make list
+      'fate-rust-compiler-v1'
+      builder-artifact-hash
+      lock-hash
+      toolchain.trim()
+
+  back digest-sha256-text(payload-lines.join('\n'))
+
+# Computes the object storage file path under
+# `<cache-dir>/objects/<shard>/<key>.<ext>`.
+task cache-object-file-path
+  take cache-directory, like text
+  take cache-key, like text
+  take extension, like text
+  like text
+
+  firm shard
+    substring
+      bind value, cache-key
+      bind start-index, 0
+      bind end-index, 2
+
+  firm objects-directory
+    path-join(path-join(cache-directory, 'objects'), shard)
+
+  back path-join(objects-directory, '{cache-key}.{extension}')
+
+# Computes the closure manifest path under
+# `<cache-dir>/manifests/<key>.json`.
+task cache-manifest-file-path
+  take cache-directory, like text
+  take closure-key, like text
+  like text
+
+  firm manifests-directory, path-join(cache-directory, 'manifests')
+  back path-join(manifests-directory, '{closure-key}.json')
+
+# Atomically writes text to `target-path` via a sibling
+# temporary file + rename.
+task write-cache-text-atomic
+  take target-path, like text
+  take content, like text
+  like boolean
+
+  make-folder(path-directory(target-path))
+
+  firm temporary-path
+    '{target-path}.{read-current-process().id}.{version4()}.tmp'
+
+  firm wrote, write-path(temporary-path, content)
+
+  case not(wrote)
+    back false
+  case rename-path(temporary-path, target-path)
+    back true
+
+  firm fallback, write-path(target-path, content)
+  flex cleanup-ignored, false
+
+  risk
+    remove-all(temporary-path)
+
+    hook halt
+      take ignored-problem
+
+      save cleanup-ignored, true
+
+  back fallback
+
+# Resolves one Fate `load <specification>` path relative to
+# `from-file` and `repository-root`.
+task resolve-fate-load-target, mark private
+  take repository-root, like text
+  take from-file, like text
+  take raw-specification, like text
+  like text
+
+  firm specification, raw-specification.trim()
+
+  case
+    or
+      is-absent(specification)
+      text-contains(specification, '\{platform\}')
+
+    back ''
+
+  flex base-path, ''
+
+  fork
+    case
+      or
+        starts-with(specification, './')
+        starts-with(specification, '../')
+
+      save base-path, resolve-path(path-directory(from-file), specification)
+    case starts-with(specification, '@fate/')
+      firm rest, substring(specification, 6)
+      firm slash, index-of(rest, '/')
+
+      fork
+        case is-below(slash, 0)
+          save base-path
+            path-join path-join(path-join(repository-root, 'deck'), rest)
+              'code/base'
+        miss
+          firm deck-name
+            substring
+              bind value, rest
+              bind start-index, 0
+              bind end-index, slash
+
+          firm sub-path, substring(rest, add(slash, 1))
+
+          save base-path
+            path-join path-join(path-join(repository-root, 'deck'), deck-name)
+              'code/{sub-path}'
+    case starts-with(specification, '@term/')
+      firm rest, substring(specification, 6)
+      firm slash, index-of(rest, '/')
+
+      fork
+        case is-below(slash, 0)
+          save base-path
+            path-join path-join(path-join(repository-root, 'deck'), rest)
+              'code/base'
+        miss
+          firm deck-name
+            substring
+              bind value, rest
+              bind start-index, 0
+              bind end-index, slash
+
+          firm sub-path, substring(rest, add(slash, 1))
+
+          save base-path
+            path-join path-join(path-join(repository-root, 'deck'), deck-name)
+              'code/{sub-path}'
+    miss back ''
+
+  firm candidates, like list text
+    make list
+      '{base-path}.fate'
+      '{base-path}.term'
+      '{base-path}.tree'
+      path-join(base-path, 'base.fate')
+      path-join(base-path, 'base.term')
+      path-join(base-path, 'base.tree')
+
+  walk candidates
+    take candidate
+
+    case path-exists(candidate)
+      back candidate
+
+  back ''
+
+# Extracts direct `load` specifiers and a deterministic public
+# interface digest from one `.fate` source text in a single O(N)
+# pass over lines.
+form parsed-fate-surface
+  link load-specifications, like list text
+  link interface-hash, like text
+
+task parse-fate-module-surface, mark private
+  take source-text, like text
+  like parsed-fate-surface
+
+  flex load-specifications, like list text
+    make list
+
+  flex interface-lines, like list text
+    make list
+
+  flex in-header, false
+
+  walk split(source-text, '\n')
+    take raw-line
+
+    firm trimmed-line, raw-line.trim()
+
+    case
+      or
+        is-absent(trimmed-line)
+        starts-with(trimmed-line, '#')
+
+      turn next
+
+    firm is-top-level, not(starts-with(raw-line, ' '))
+
+    fork
+      case is-top-level
+        save in-header, false
+
+        case starts-with(trimmed-line, 'load ')
+          firm after-load, substring(trimmed-line, 5).trim()
+          firm space-index, index-of(after-load, ' ')
+          firm comma-index, index-of(after-load, ',')
+          flex end-index, -1
+
+          case is-minimum(space-index, 0)
+            save end-index, space-index
+
+          case
+            and
+              is-minimum(comma-index, 0)
+              or
+                is-below(end-index, 0)
+                is-below(comma-index, end-index)
+
+            save end-index, comma-index
+
+          flex specification, after-load
+
+          case is-above(end-index, 0)
+            save specification
+              substring
+                bind value, after-load
+                bind start-index, 0
+                bind end-index
+
+          load-specifications.push(specification)
+          interface-lines.push(trimmed-line)
+
+          save in-header, true
+          turn next
+
+        firm is-public-declaration
+          and
+            not(text-contains(trimmed-line, 'mark private'))
+            or
+              starts-with(trimmed-line, 'task ')
+              starts-with(trimmed-line, 'form ')
+              starts-with(trimmed-line, 'mold ')
+              starts-with(trimmed-line, 'mask ')
+              starts-with(trimmed-line, 'firm ')
+              starts-with(trimmed-line, 'bear ')
+              starts-with(trimmed-line, 'lace ')
+              starts-with(trimmed-line, 'hook ')
+
+        case is-public-declaration
+          interface-lines.push(trimmed-line)
+
+          save in-header, true
+      case in-header
+        firm is-signature-line
+          or
+            starts-with(trimmed-line, 'take ')
+            starts-with(trimmed-line, 'like ')
+            starts-with(trimmed-line, 'link ')
+            starts-with(trimmed-line, 'case ')
+            starts-with(trimmed-line, 'suit ')
+            starts-with(trimmed-line, 'find ')
+            starts-with(trimmed-line, 'mark ')
+            starts-with(trimmed-line, 'fall ')
+            starts-with(trimmed-line, 'need ')
+
+        fork
+          case is-signature-line
+            interface-lines.push(trimmed-line)
+          miss
+            save in-header, false
+
+  firm interface-digest, digest-sha256-text(interface-lines.join('\n'))
+
+  back
+    make parsed-fate-surface
+      bind load-specifications
+      bind interface-hash, interface-digest
+
+# Computes the deterministic SHA-256 cache key for one module
+# from compiler digest, module source hash, sorted direct
+# dependency interface/source hashes, and flags.
+task compute-module-emit-cache-key
+  take compiler-digest, like text
+  take module-id, like text
+  take source-hash, like text
+  take dependency-hashes, like list text
+  take target-flags, like text
+  like text
+
+  firm sorted-deps, dependency-hashes.sort(from-texts)
+  firm deps-block, sorted-deps.join('\n')
+
+  firm key-lines, like list text
+    make list
+      'fate-rust-emit-module-v1'
+      compiler-digest
+      module-id
+      source-hash
+      target-flags
+      deps-block
+
+  back digest-sha256-text(key-lines.join('\n'))
+
+# Walks the `.fate` import graph starting from `entry-absolute`
+# in O(V+E) and produces deterministic per-module and
+# whole-closure SHA-256 cache keys.
+task scan-fate-module-closure
+  take repository-root, like text
+  take entry-absolute, like text
+  take compiler-digest, like text
+  take target-flags, like text
+  like fate-closure-fingerprint
+
+  firm backslash, rune-to-text(92)
+
+  firm entry-relative
+    replace-all
+      bind value, relative-path(repository-root, entry-absolute)
+      bind search, backslash
+      bind replacement, '/'
+
+  flex queue, like list text
+    make list
+
+  flex visited, like hash text, boolean
+    make hash
+
+  flex absolute-by-relative, like hash text, text
+    make hash
+
+  flex source-hash-by-relative, like hash text, text
+    make hash
+
+  flex interface-hash-by-relative, like hash text, text
+    make hash
+
+  flex size-by-relative, like hash text, number
+    make hash
+
+  flex dependencies-by-relative, like hash text, list(text)
+    make hash
+
+  flex discovered-paths, like list text
+    make list
+
+  queue.push(entry-absolute)
+  visited.set(entry-absolute, true)
+
+  flex head, 0
+
+  # Bound the BFS loop defensively by 65536 modules so
+  # termination is verifiable.
+  firm maximum-modules, 65536
+
+  walk case
+    and
+      is-below(head, queue.length)
+      is-below(head, maximum-modules)
+
+    fall subtract(maximum-modules, head)
+
+    firm current-absolute, queue.get(head)
+    save head, add(head, 1)
+
+    case not(path-exists(current-absolute))
+      turn next
+
+    firm current-relative
+      replace-all
+        bind value, relative-path(repository-root, current-absolute)
+        bind search, backslash
+        bind replacement, '/'
+
+    flex raw-text, ''
+    flex raw-hash, ''
+    flex raw-size, 0
+
+    risk
+      firm raw-bytes, read-bytes(current-absolute)
+      save raw-size, bytes-length(raw-bytes)
+      save raw-hash, digest-sha256-bytes-text(raw-bytes)
+      save raw-text, read-file(current-absolute)
+
+      hook halt
+        take ignored-problem
+
+        turn next
+
+    firm surface, parse-fate-module-surface(raw-text)
+
+    flex resolved-dependencies, like list text
+      make list
+
+    flex seen-dependency, like hash text, boolean
+      make hash
+
+    walk surface.load-specifications
+      take load-specification
+
+      firm resolved-target
+        resolve-fate-load-target
+          bind repository-root
+          bind from-file, current-absolute
+          bind raw-specification, load-specification
+
+      case is-present(resolved-target)
+        firm target-relative
+          replace-all
+            bind value, relative-path(repository-root, resolved-target)
+            bind search, backslash
+            bind replacement, '/'
+
+        case not(seen-dependency.has(target-relative))
+          seen-dependency.set(target-relative, true)
+          resolved-dependencies.push(target-relative)
+
+        case not(visited.has(resolved-target))
+          visited.set(resolved-target, true)
+          queue.push(resolved-target)
+
+    discovered-paths.push(current-relative)
+    absolute-by-relative.set(current-relative, current-absolute)
+    source-hash-by-relative.set(current-relative, raw-hash)
+    interface-hash-by-relative.set(current-relative, surface.interface-hash)
+    size-by-relative.set(current-relative, raw-size)
+
+    dependencies-by-relative.set current-relative
+      resolved-dependencies.sort(from-texts)
+
+  firm sorted-paths, discovered-paths.sort(from-texts)
+
+  flex modules, like list fate-module-entry
+    make list
+
+  flex module-key-by-path, like hash text, text
+    make hash
+
+  flex closure-rows, like list text
+    make list
+
+  walk sorted-paths
+    take module-relative
+
+    firm direct-deps
+      dependencies-by-relative.get-or(module-relative, make list)
+
+    flex dep-signatures, like list text
+      make list
+
+    walk direct-deps
+      take dep-relative
+
+      firm dep-interface, interface-hash-by-relative.get-or(dep-relative, '')
+      firm dep-source, source-hash-by-relative.get-or(dep-relative, '')
+
+      dep-signatures.push('{dep-relative}:{dep-interface}:{dep-source}')
+
+    firm source-hash, source-hash-by-relative.get-or(module-relative, '')
+
+    firm module-key
+      compute-module-emit-cache-key
+        bind compiler-digest
+        bind module-id, module-relative
+        bind source-hash
+        bind dependency-hashes, dep-signatures
+        bind target-flags
+
+    module-key-by-path.set(module-relative, module-key)
+    closure-rows.push('{module-relative}={module-key}')
+
+    modules.push
+      make fate-module-entry
+        bind relative-path, module-relative
+        bind absolute-path, absolute-by-relative.get-or(module-relative, '')
+        bind source-hash
+        bind interface-hash
+          interface-hash-by-relative.get-or(module-relative, '')
+        bind byte-size, size-by-relative.get-or(module-relative, 0)
+        bind direct-dependencies, direct-deps
+        bind cache-key, module-key
+
+  firm closure-lines, like list text
+    make list
+      'fate-rust-emit-closure-v1'
+      compiler-digest
+      target-flags
+      closure-rows.join('\n')
+
+  firm closure-key, digest-sha256-text(closure-lines.join('\n'))
+
+  back
+    make fate-closure-fingerprint
+      bind entry-relative
+      bind compiler-digest
+      bind target-flags
+      bind key, closure-key
+      bind modules
+      bind module-key-by-path
+
+# Reads one cached module Rust file if present and intact, else
+# empty text.
+task read-cached-module-rust
+  take cache-directory, like text
+  take cache-key, like text
+  like text
+
+  firm object-path
+    cache-object-file-path
+      bind cache-directory
+      bind cache-key
+      bind extension, 'rs'
+
+  case not(path-exists(object-path))
+    back ''
+
+  flex loaded, ''
+
+  risk
+    save loaded, read-file(object-path)
+
+    hook halt
+      take ignored-problem
+
+      save loaded, ''
+
+  back loaded
+
+# Atomically stores one emitted Rust module and sidecar metadata
+# in the cache.
+task store-cached-module-rust
+  take cache-directory, like text
+  take cache-key, like text
+  take module-id, like text
+  take rust-source, like text
+  like boolean
+
+  firm object-path
+    cache-object-file-path
+      bind cache-directory
+      bind cache-key
+      bind extension, 'rs'
+
+  firm metadata-path
+    cache-object-file-path
+      bind cache-directory
+      bind cache-key
+      bind extension, 'meta.json'
+
+  firm content-sha, digest-sha256-text(rust-source)
+  firm wrote-source, write-cache-text-atomic(object-path, rust-source)
+
+  case not(wrote-source)
+    back false
+
+  flex metadata, make-object()
+
+  save metadata
+    set-field
+      bind value, metadata
+      bind key, 'schema'
+      bind field, from-text('1')
+
+  save metadata
+    set-field
+      bind value, metadata
+      bind key, 'module'
+      bind field, from-text(module-id)
+
+  save metadata
+    set-field
+      bind value, metadata
+      bind key, 'key'
+      bind field, from-text(cache-key)
+
+  save metadata
+    set-field
+      bind value, metadata
+      bind key, 'sha256'
+      bind field, from-text(content-sha)
+
+  write-cache-text-atomic metadata-path
+    '{stringify-indented(metadata, 2)}\n'
+
+  back true
+
+# Materializes one cached object into `destination-path` via
+# hardlink (with safe copy fallback), preserving mtime when the
+# destination already matches and never mutating a hardlinked
+# cache entry in place.
+task materialize-cached-file, mark async
+  take cached-path, like text
+  take destination-path, like text
+  take expected-sha256, like text
+  like boolean
+
+  case not(path-exists(cached-path))
+    back false
+
+  make-folder(path-directory(destination-path))
+
+  case path-exists(destination-path)
+    flex existing-sha, ''
+
+    risk
+      save existing-sha
+        digest-sha256-bytes-text(read-bytes(destination-path))
+
+      hook halt
+        take ignored-problem
+
+        save existing-sha, ''
+
+    case is-same(existing-sha, expected-sha256)
+      back true
+
+    firm body, read-file(cached-path)
+    back write-cache-text-atomic(destination-path, body)
+
+  flex hardlink-failed, false
+
+  risk
+    make-link
+      bind from, cached-path
+      bind to, destination-path
+      bind hard, true
+      wait true
+
+    hook halt
+      take ignored-problem
+
+      save hardlink-failed, true
+
+  case path-exists(destination-path)
+    back true
+
+  risk
+    copy-path(cached-path, destination-path)
+
+    hook halt
+      take ignored-problem
+
+      back false
+
+  back path-exists(destination-path)
+
+# Helper: converts a JSON array of strings to a typed list of
+# text.
+task decode-json-text-array, mark private
+  take node, like unknown
+  like list text
+
+  flex items, like list text
+    make list
+
+  case not(is-array(node))
+    back items
+
+  firm total, array-size(node)
+  flex index, 0
+
+  walk case, is-below(index, total)
+    fall subtract(total, index)
+    items.push(as-text(array-item(node, index)))
+
+    save index, add(index, 1)
+
+  back items
+
+# Helper: converts a list of text to a JSON array.
+task encode-json-text-array, mark private
+  take items, like list text
+  like unknown
+
+  flex output, make-array()
+
+  walk items
+    take item
+
+    save output, push-item(output, from-text(item))
+
+  back output
+
+# Counts how many `.fate` module keys in `fingerprint` already
+# have cached objects.
+task count-per-module-cache-hits
+  take cache-directory, like text
+  take fingerprint, like fate-closure-fingerprint
+  like number
+
+  flex hits, 0
+
+  walk fingerprint.modules
+    take entry
+
+    firm object-path
+      cache-object-file-path
+        bind cache-directory
+        bind cache-key, entry.cache-key
+        bind extension, 'rs'
+
+    case path-exists(object-path)
+      save hits, add(hits, 1)
+
+  back hits
+
+# Probes the emit cache for a full closure hit; when every
+# referenced object exists and verifies against its recorded
+# SHA-256, materializes all files into `output-directory`
+# without invoking the Rust compiler emitter.
+task probe-and-materialize-emit-cache, mark async
+  take cache-directory, like text
+  take fingerprint, like fate-closure-fingerprint
+  take output-directory, like text
+  like emit-cache-probe-result
+
+  firm empty-list, like list text
+    make list
+
+  firm module-hits
+    count-per-module-cache-hits(cache-directory, fingerprint)
+
+  firm module-misses, subtract(fingerprint.modules.length, module-hits)
+
+  firm manifest-path
+    cache-manifest-file-path(cache-directory, fingerprint.key)
+
+  case not(path-exists(manifest-path))
+    back
+      make emit-cache-probe-result
+        bind hit, false
+        bind hits, module-hits
+        bind misses, module-misses
+        bind native-tasks, empty-list
+        bind forwarded-tasks, empty-list
+        bind forwarded, empty-list
+        bind workspace-members, empty-list
+
+  flex parsed-ok, true
+  flex manifest, make-object()
+
+  risk
+    save manifest, json-parse(read-file(manifest-path))
+
+    hook halt
+      take ignored-problem
+
+      save parsed-ok, false
+
+  case or(not(parsed-ok), not(is-object(manifest)))
+    back
+      make emit-cache-probe-result
+        bind hit, false
+        bind hits, module-hits
+        bind misses, module-misses
+        bind native-tasks, empty-list
+        bind forwarded-tasks, empty-list
+        bind forwarded, empty-list
+        bind workspace-members, empty-list
+
+  firm files-node, get-field(manifest, 'files')
+
+  case not(is-array(files-node))
+    back
+      make emit-cache-probe-result
+        bind hit, false
+        bind hits, module-hits
+        bind misses, module-misses
+        bind native-tasks, empty-list
+        bind forwarded-tasks, empty-list
+        bind forwarded, empty-list
+        bind workspace-members, empty-list
+
+  firm total-files, array-size(files-node)
+
+  case is-same(total-files, 0)
+    back
+      make emit-cache-probe-result
+        bind hit, false
+        bind hits, module-hits
+        bind misses, module-misses
+        bind native-tasks, empty-list
+        bind forwarded-tasks, empty-list
+        bind forwarded, empty-list
+        bind workspace-members, empty-list
+
+  flex artifacts, like list cached-artifact-entry
+    make list
+
+  flex all-verified, true
+  flex index, 0
+
+  walk case, and(is-below(index, total-files), all-verified)
+    fall subtract(total-files, index)
+
+    firm row, array-item(files-node, index)
+    firm relative-file, field-text(row, 'path')
+    firm object-key, field-text(row, 'key')
+    firm expected-sha, field-text(row, 'sha256')
+    firm extension, field-text(row, 'ext')
+
+    firm object-path
+      cache-object-file-path
+        bind cache-directory
+        bind cache-key, object-key
+        bind extension
+
+    fork
+      case
+        and
+          is-present(relative-file)
+          is-present(object-key)
+          path-exists(object-path)
+
+        flex actual-sha, ''
+
+        risk
+          save actual-sha, digest-sha256-bytes-text(read-bytes(object-path))
+
+          hook halt
+            take ignored-problem
+
+            save actual-sha, ''
+
+        fork
+          case is-same(actual-sha, expected-sha)
+            artifacts.push
+              make cached-artifact-entry
+                bind relative-path, relative-file
+                bind object-key
+                bind sha256, expected-sha
+                bind extension
+          miss
+            save all-verified, false
+      miss
+        save all-verified, false
+
+    save index, add(index, 1)
+
+  case not(all-verified)
+    back
+      make emit-cache-probe-result
+        bind hit, false
+        bind hits, module-hits
+        bind misses, module-misses
+        bind native-tasks, empty-list
+        bind forwarded-tasks, empty-list
+        bind forwarded, empty-list
+        bind workspace-members, empty-list
+
+  make-folder(output-directory)
+
+  flex materialized-ok, true
+
+  walk artifacts
+    take artifact
+
+    firm object-path
+      cache-object-file-path
+        bind cache-directory
+        bind cache-key, artifact.object-key
+        bind extension, artifact.extension
+
+    firm destination-path
+      path-join(output-directory, artifact.relative-path)
+
+    firm ok
+      materialize-cached-file
+        bind cached-path, object-path
+        bind destination-path
+        bind expected-sha256, artifact.sha256
+
+    case not(ok)
+      save materialized-ok, false
+
+  case not(materialized-ok)
+    back
+      make emit-cache-probe-result
+        bind hit, false
+        bind hits, module-hits
+        bind misses, module-misses
+        bind native-tasks, empty-list
+        bind forwarded-tasks, empty-list
+        bind forwarded, empty-list
+        bind workspace-members, empty-list
+
+  back
+    make emit-cache-probe-result
+      bind hit, true
+      bind hits, artifacts.length
+      bind misses, 0
+      bind native-tasks
+        decode-json-text-array(get-field(manifest, 'nativeTasks'))
+      bind forwarded-tasks
+        decode-json-text-array(get-field(manifest, 'forwardedTasks'))
+      bind forwarded, decode-json-text-array(get-field(manifest, 'forwarded'))
+      bind workspace-members
+        decode-json-text-array(get-field(manifest, 'workspaceMembers'))
+
+# Collects every emitted file inside `crate-directory` skipping
+# `target/`, `.cargo/`, and `emit.json`.
+task collect-cacheable-crate-files, mark private
+  take crate-directory, like text
+  like list text
+
+  firm backslash, rune-to-text(92)
+
+  flex files, like list text
+    make list
+
+  flex stack, like list text
+    make list
+
+  stack.push(crate-directory)
+
+  flex visited-folders, 0
+  firm maximum-folders, 32768
+
+  walk case
+    and
+      is-present(stack)
+      is-below(visited-folders, maximum-folders)
+
+    fall subtract(maximum-folders, visited-folders)
+
+    save visited-folders, add(visited-folders, 1)
+    firm current-directory, stack.pop()
+
+    flex entries, like list
+      make list
+
+    risk
+      save entries, list-directory(current-directory)
+
+      hook halt
+        take ignored-problem
+
+        turn next
+
+    walk entries
+      take entry
+
+      firm full-path, path-join(current-directory, entry.name)
+
+      sift entry.kind
+        case directory
+          case
+            and
+              is-different(entry.name, 'target')
+              is-different(entry.name, '.cargo')
+
+            stack.push(full-path)
+
+        case file
+          firm relative-file
+            replace-all
+              bind value, relative-path(crate-directory, full-path)
+              bind search, backslash
+              bind replacement, '/'
+
+          case is-different(relative-file, 'emit.json')
+            files.push(relative-file)
+
+        case link
+          turn next
+        case other
+          turn next
+
+  back files.sort(from-texts)
+
+# Returns the cache object extension for a crate file path.
+task cache-extension-for-file, mark private
+  take relative-file, like text
+  like text
+
+  case ends-with(relative-file, '.rs')
+    back 'rs'
+  case ends-with(relative-file, '.toml')
+    back 'toml'
+  case ends-with(relative-file, '.lock')
+    back 'lock'
+
+  back 'txt'
+
+# Atomically populates the content-addressed emit cache with
+# every emitted Rust file, Cargo manifest, lockfile, and closure
+# manifest from `output-directory`.
+task populate-emit-cache-closure
+  take cache-directory, like text
+  take fingerprint, like fate-closure-fingerprint
+  take output-directory, like text
+  take native-tasks, like list text
+  take forwarded-tasks, like list text
+  take forwarded, like list text
+  take workspace-members, like list text
+  like emit-cache-populate-result
+
+  firm relative-files, collect-cacheable-crate-files(output-directory)
+
+  flex file-rows, make-array()
+  flex cache-hits, 0
+  flex cache-misses, 0
+  flex stored-files, 0
+
+  walk relative-files
+    take relative-file
+
+    firm absolute-file, path-join(output-directory, relative-file)
+    firm content, read-file(absolute-file)
+    firm content-sha, digest-sha256-text(content)
+    firm extension, cache-extension-for-file(relative-file)
+
+    firm object-key-lines, like list text
+      make list
+        'fate-rust-artifact-v1'
+        relative-file
+        content-sha
+
+    firm object-key, digest-sha256-text(object-key-lines.join('\n'))
+
+    firm object-path
+      cache-object-file-path
+        bind cache-directory
+        bind cache-key, object-key
+        bind extension
+
+    fork
+      case path-exists(object-path)
+        save cache-hits, add(cache-hits, 1)
+      miss
+        save cache-misses, add(cache-misses, 1)
+
+        case write-cache-text-atomic(object-path, content)
+          save stored-files, add(stored-files, 1)
+
+    flex row, make-object()
+
+    save row
+      set-field
+        bind value, row
+        bind key, 'path'
+        bind field, from-text(relative-file)
+
+    save row
+      set-field
+        bind value, row
+        bind key, 'key'
+        bind field, from-text(object-key)
+
+    save row
+      set-field
+        bind value, row
+        bind key, 'sha256'
+        bind field, from-text(content-sha)
+
+    save row
+      set-field
+        bind value, row
+        bind key, 'ext'
+        bind field, from-text(extension)
+
+    save file-rows, push-item(file-rows, row)
+
+  flex manifest, make-object()
+
+  save manifest
+    set-field
+      bind value, manifest
+      bind key, 'schema'
+      bind field, from-text('1')
+
+  save manifest
+    set-field
+      bind value, manifest
+      bind key, 'closureKey'
+      bind field, from-text(fingerprint.key)
+
+  save manifest
+    set-field
+      bind value, manifest
+      bind key, 'compilerDigest'
+      bind field, from-text(fingerprint.compiler-digest)
+
+  save manifest
+    set-field
+      bind value, manifest
+      bind key, 'targetFlags'
+      bind field, from-text(fingerprint.target-flags)
+
+  save manifest
+    set-field
+      bind value, manifest
+      bind key, 'files'
+      bind field, file-rows
+
+  save manifest
+    set-field
+      bind value, manifest
+      bind key, 'nativeTasks'
+      bind field, encode-json-text-array(native-tasks)
+
+  save manifest
+    set-field
+      bind value, manifest
+      bind key, 'forwardedTasks'
+      bind field, encode-json-text-array(forwarded-tasks)
+
+  save manifest
+    set-field
+      bind value, manifest
+      bind key, 'forwarded'
+      bind field, encode-json-text-array(forwarded)
+
+  save manifest
+    set-field
+      bind value, manifest
+      bind key, 'workspaceMembers'
+      bind field, encode-json-text-array(workspace-members)
+
+  firm manifest-path
+    cache-manifest-file-path(cache-directory, fingerprint.key)
+
+  write-cache-text-atomic manifest-path
+    '{stringify-indented(manifest, 2)}\n'
+
+  back
+    make emit-cache-populate-result
+      bind hits, cache-hits
+      bind misses, cache-misses
+      bind stored-files

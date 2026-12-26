@@ -1,0 +1,443 @@
+# Bounded parallel per-module Rust emission with LPT (Longest
+# Processing Time first) scheduling and content-addressed cache
+# integration (`--jobs <n>`).
+
+load @fate/base/clock
+  find sleep
+
+load @fate/base/cryptography/digest
+  find digest-sha256-text
+
+load @fate/base/environment
+  find has-variable
+  find variable
+
+load @fate/base/file/blocking
+  find exists, name path-exists
+  find read, name read-file
+
+load @fate/base/file/create
+  find make-folder
+
+load @fate/base/hash
+  find hash
+
+load @fate/base/list
+  find list
+
+load @fate/base/machine
+  find count-cores
+
+load @fate/base/ordering
+  find from-numbers
+  find from-texts
+  find ordering
+
+load @fate/base/path
+  find directory, name path-directory
+
+load @fate/base/process/child
+  find child
+  find read-state
+  find start, name start-child
+  find wait, name wait-child
+
+load @fate/base/text
+  find trim
+
+load @fate/base/text/number
+  find parse-integer
+
+load ./emit-cache
+  find cache-object-file-path
+  find materialize-cached-file
+  find read-cached-module-rust
+  find store-cached-module-rust
+
+# One module queued for Rust emission.
+form module-emit-job
+  link slot-index, like number
+  link id, like text
+  link source-path, like text
+  link output-path, like text
+  link cache-key, like text
+  link byte-size, like number
+
+# One completed module emit result (restored into deterministic
+# slot order).
+form module-emit-outcome
+  link slot-index, like number
+  link id, like text
+  link output-path, like text
+  link ok, like boolean
+  link from-cache, like boolean
+  link error-text, like text
+
+# Aggregate summary for a parallel module emission batch.
+form parallel-emit-summary
+  link total, like number
+  link cache-hits, like number
+  link cache-misses, like number
+  link jobs-used, like number
+  link outcomes, like list module-emit-outcome
+  link failed-modules, like list text
+
+# Active running child process slot in the bounded worker pool.
+form active-emit-worker
+  link job, like module-emit-job
+  link process, like child
+
+# Resolves effective concurrency from `--jobs`, `FATE_EMIT_JOBS`
+# / `FATE_NATIVE_JOBS`, or logical core count (clamped to
+# 1..32).
+task resolve-emit-jobs
+  take requested-jobs, like number
+  like number
+
+  flex resolved, requested-jobs
+
+  case is-maximum(resolved, 0)
+    flex raw-environment, ''
+
+    case has-variable('FATE_EMIT_JOBS')
+      save raw-environment, variable('FATE_EMIT_JOBS').trim()
+
+    case
+      and
+        is-absent(raw-environment)
+        has-variable('FATE_NATIVE_JOBS')
+
+      save raw-environment, variable('FATE_NATIVE_JOBS').trim()
+
+    case is-present(raw-environment)
+      risk
+        save resolved, parse-integer(raw-environment)
+
+        hook halt
+          take ignored-problem
+
+          save resolved, 0
+
+  case is-maximum(resolved, 0)
+    save resolved, count-cores()
+
+  case is-below(resolved, 1)
+    back 1
+  case is-above(resolved, 32)
+    back 32
+
+  back resolved
+
+# LPT comparator: heavier modules (more source bytes) run first;
+# ties break deterministically by ascending id.
+task compare-jobs-lpt, mark private
+  take left, like module-emit-job
+  take right, like module-emit-job
+  like ordering
+
+  case is-above(left.byte-size, right.byte-size)
+    back from-numbers(0, 1)
+  case is-below(left.byte-size, right.byte-size)
+    back from-numbers(1, 0)
+
+  back from-texts(left.id, right.id)
+
+# Comparator restoring deterministic original slot order after
+# parallel execution.
+task compare-outcomes-by-slot, mark private
+  take left, like module-emit-outcome
+  take right, like module-emit-outcome
+  like ordering
+
+  back from-numbers(left.slot-index, right.slot-index)
+
+# Schedules module emit jobs in Longest-Processing-Time-first
+# (LPT) order.
+task schedule-modules-lpt
+  take jobs, like list module-emit-job
+  like list module-emit-job
+
+  back jobs.sort(compare-jobs-lpt)
+
+# Builds the argument vector to emit one `.fate` module to Rust.
+task build-single-module-emit-arguments, mark private
+  take prefix-arguments, like list text
+  take source-path, like text
+  take output-path, like text
+  like list text
+
+  flex arguments, like list text
+    make list
+
+  walk prefix-arguments
+    take item
+
+    arguments.push(item)
+
+  arguments.push('build')
+  arguments.push('--emit')
+  arguments.push('rust')
+  arguments.push(source-path)
+  arguments.push('--output')
+  arguments.push(output-path)
+  arguments.push('--color')
+  arguments.push('never')
+  arguments.push('--no-progress')
+
+  back arguments
+
+# Emits a batch of `.fate` modules to Rust with
+# content-addressed caching and bounded parallel worker
+# subprocesses (`--jobs`), keeping result ordering strictly
+# deterministic regardless of worker completion order.
+task emit-modules-parallel, mark async
+  take jobs, like list module-emit-job
+  take builder-executable, like text
+  take builder-prefix-arguments, like list text
+  take working-directory, like text
+  take environment, like hash text, text
+  take cache-directory, like text
+  take use-cache, like boolean
+  take requested-jobs, like number
+  take parallel-threshold, like number
+  like parallel-emit-summary
+
+  firm effective-jobs, resolve-emit-jobs(requested-jobs)
+  flex effective-threshold, parallel-threshold
+
+  case is-maximum(effective-threshold, 0)
+    save effective-threshold, 2
+
+  flex outcomes, like list module-emit-outcome
+    make list
+
+  flex failed-modules, like list text
+    make list
+
+  flex pending-misses, like list module-emit-job
+    make list
+
+  flex cache-hits, 0
+
+  # Pass 1: resolve cache hits immediately without spawning
+  # compiler workers.
+  walk jobs
+    take job
+
+    flex hit-restored, false
+
+    case
+      and
+        use-cache
+        is-present(cache-directory)
+        is-present(job.cache-key)
+
+      firm cached-text
+        read-cached-module-rust(cache-directory, job.cache-key)
+
+      case is-present(cached-text)
+        firm cached-object-path
+          cache-object-file-path
+            bind cache-directory
+            bind cache-key, job.cache-key
+            bind extension, 'rs'
+
+        firm restored
+          materialize-cached-file
+            bind cached-path, cached-object-path
+            bind destination-path, job.output-path
+            bind expected-sha256, digest-sha256-text(cached-text)
+            wait true
+
+        case restored
+          save hit-restored, true
+          save cache-hits, add(cache-hits, 1)
+
+          outcomes.push
+            make module-emit-outcome
+              bind slot-index, job.slot-index
+              bind id, job.id
+              bind output-path, job.output-path
+              bind ok, true
+              bind from-cache, true
+              bind error-text, ''
+
+    case not(hit-restored)
+      pending-misses.push(job)
+
+  firm cache-misses, pending-misses.length
+
+  case is-same(cache-misses, 0)
+    back
+      make parallel-emit-summary
+        bind total, jobs.length
+        bind cache-hits
+        bind cache-misses, 0
+        bind jobs-used, 1
+        bind outcomes, outcomes.sort(compare-outcomes-by-slot)
+        bind failed-modules
+
+  # Pass 2: schedule cache misses heaviest-first (LPT).
+  firm scheduled-misses, schedule-modules-lpt(pending-misses)
+  flex worker-limit, effective-jobs
+
+  case is-below(cache-misses, effective-threshold)
+    save worker-limit, 1
+
+  case is-above(worker-limit, cache-misses)
+    save worker-limit, cache-misses
+
+  flex active, like list active-emit-worker
+    make list
+
+  flex next-miss, 0
+  flex completed-misses, 0
+
+  # Bound poll iterations generously (~2 hours at 10ms
+  # intervals) for termination proof.
+  firm maximum-poll-ticks, 720000
+  flex poll-tick, 0
+
+  walk case
+    and
+      is-below(completed-misses, cache-misses)
+      is-below(poll-tick, maximum-poll-ticks)
+
+    fall subtract(maximum-poll-ticks, poll-tick)
+
+    save poll-tick, add(poll-tick, 1)
+
+    # Refill free worker slots up to `worker-limit`.
+    flex launch-steps, 0
+
+    walk case
+      and
+        is-below(active.length, worker-limit)
+        is-below(next-miss, cache-misses)
+        is-below(launch-steps, worker-limit)
+
+      fall subtract(worker-limit, launch-steps)
+
+      save launch-steps, add(launch-steps, 1)
+      firm next-job, scheduled-misses.get(next-miss)
+      save next-miss, add(next-miss, 1)
+
+      make-folder(path-directory(next-job.output-path))
+
+      firm arguments
+        build-single-module-emit-arguments
+          bind prefix-arguments, builder-prefix-arguments
+          bind source-path, next-job.source-path
+          bind output-path, next-job.output-path
+
+      flex launched-ok, true
+      flex launch-error, ''
+
+      risk
+        firm child-handle
+          start-child
+            bind command, builder-executable
+            bind argument-list, arguments
+            bind directory, working-directory
+            bind environment
+            wait true
+
+        active.push
+          make active-emit-worker
+            bind job, next-job
+            bind process, child-handle
+
+        hook halt
+          take problem
+
+          save launched-ok, false
+          save launch-error, '{problem}'
+
+      case not(launched-ok)
+        save completed-misses, add(completed-misses, 1)
+
+        failed-modules.push(next-job.id)
+
+        outcomes.push
+          make module-emit-outcome
+            bind slot-index, next-job.slot-index
+            bind id, next-job.id
+            bind output-path, next-job.output-path
+            bind ok, false
+            bind from-cache, false
+            bind error-text, launch-error
+
+    # Reap any completed workers without blocking the rest of
+    # the pool.
+    flex still-running, like list active-emit-worker
+      make list
+
+    flex reaped-any, false
+
+    walk active
+      take worker
+
+      firm state, read-state(worker.process)
+
+      fork
+        case or(state.ended, is-same(worker-limit, 1))
+          save reaped-any, true
+          save completed-misses, add(completed-misses, 1)
+          firm done, wait wait-child(worker.process)
+
+          firm ok
+            and
+              is-same(done.code, 0)
+              path-exists(worker.job.output-path)
+
+          fork
+            case ok
+              case
+                and
+                  use-cache
+                  is-present(cache-directory)
+                  is-present(worker.job.cache-key)
+
+                firm emitted-rust, read-file(worker.job.output-path)
+
+                store-cached-module-rust
+                  bind cache-directory
+                  bind cache-key, worker.job.cache-key
+                  bind module-id, worker.job.id
+                  bind rust-source, emitted-rust
+
+              outcomes.push
+                make module-emit-outcome
+                  bind slot-index, worker.job.slot-index
+                  bind id, worker.job.id
+                  bind output-path, worker.job.output-path
+                  bind ok, true
+                  bind from-cache, false
+                  bind error-text, ''
+            miss
+              failed-modules.push(worker.job.id)
+
+              outcomes.push
+                make module-emit-outcome
+                  bind slot-index, worker.job.slot-index
+                  bind id, worker.job.id
+                  bind output-path, worker.job.output-path
+                  bind ok, false
+                  bind from-cache, false
+                  bind error-text, done.error.trim()
+        miss
+          still-running.push(worker)
+
+    save active, still-running
+
+    case and(not(reaped-any), is-present(active))
+      wait sleep(10)
+
+  back
+    make parallel-emit-summary
+      bind total, jobs.length
+      bind cache-hits
+      bind cache-misses
+      bind jobs-used, worker-limit
+      bind outcomes, outcomes.sort(compare-outcomes-by-slot)
+      bind failed-modules, failed-modules.sort(from-texts)

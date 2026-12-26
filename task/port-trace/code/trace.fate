@@ -90,15 +90,76 @@ bind key-path
     role typescript
       {key}.slice({key}.indexOf("\0") + 1)
 
+form trace-stat-info, mark private
+  link size, like number
+  link is-file
+    like task
+      like boolean
+
+form trace-fs-handle, mark private
+  link read-file-sync
+    like task
+      take file-path, like text
+      like unknown
+  link exists-sync
+    like task
+      take file-path, like text
+      like boolean
+  link stat-sync
+    like task
+      take file-path, like text
+      like trace-stat-info
+  link lstat-sync
+    like task
+      take file-path, like text
+      like trace-stat-info
+  link readdir-sync
+    like task
+      take dir-path, like text
+      take options, like unknown
+      like unknown
+  link realpath-sync
+    like task
+      take file-path, like text
+      like text
+  link access-sync
+    like task
+      take file-path, like text
+      like void
+
+form trace-map-store, mark private
+  link has
+    like task
+      take key, like text
+      like boolean
+  link get
+    like task
+      take key, like text
+      like unknown
+  link set
+    like task
+      take key, like text
+      take value, like text
+      like unknown
+
+form trace-set-store, mark private
+  link add
+    like task
+      take value, like text
+      like unknown
+  link clear
+    like task
+      like void
+
 bind trace-map
-  like unknown
+  like trace-map-store
 
   case node
     role typescript
       new Map()
 
 bind trace-set
-  like unknown
+  like trace-set-store
 
   case node
     role typescript
@@ -184,22 +245,41 @@ bind stat-kind
 
 # what the trace holds, module state: every distinct observation
 # this process made, in the order first made, with what it saw
-# (`seen`), the open module's own keys (`own`, nothing outside a
-# module), what the process observed outside every module
-# (`outside`), and the open compile's `.tree` sources (`window`,
-# nothing outside a compile)
+# (`seen`), the open module's own keys (`own`, active when
+# `own-open` is true), what the process observed outside every
+# module (`outside`), and the open compile's `.tree` sources
+# (`window`, active when `window-open` is true)
 form trace-state, mark shared
-  link seen, like unknown
-  link own, like unknown
-  link outside, like unknown
-  link window, like unknown
+  link seen, like trace-map-store
+  link own, like trace-set-store
+  link own-open, like boolean
+  link outside, like trace-set-store
+  link window, like trace-map-store
+  link window-open, like boolean
 
 firm state
   make trace-state
     bind seen, trace-map()
-    bind own, trace-nothing()
+    bind own, trace-set()
+    bind own-open, false
     bind outside, trace-set()
-    bind window, trace-nothing()
+    bind window, trace-map()
+    bind window-open, false
+
+task narrow-trace-text, mark private
+  take value, like unknown
+  like text
+
+  sift value
+    case text
+      back value
+    miss
+      back ''
+
+task quiet-fs, mark private
+  like trace-fs-handle
+
+  back fs-trace.quiet
 
 task sha
   take data, like unknown
@@ -241,7 +321,7 @@ task observe
   take path, like text
   like text
 
-  firm fs, quiet()
+  firm fs, quiet-fs()
 
   fork
     mark unsafe
@@ -309,9 +389,8 @@ task touch
     hold
       state.seen.set(key, observe(op, at))
 
-  fork test
-    hook test, trace-is-nothing(state.own)
-    hold
+  fork
+    case not(state.own-open)
       state.outside.add(key)
     miss
       state.own.add(key)
@@ -339,7 +418,7 @@ task heard
   fork test
     hook test, or(is-equal(kind, 'stat'), is-equal(kind, 'lstat'))
     hold
-      firm saw, state.seen.get('{kind}{nul()}{at}')
+      firm saw, narrow-trace-text(state.seen.get('{kind}{nul()}{at}'))
 
       fork test
         hook test, starts-with(saw, 'f:')
@@ -351,16 +430,12 @@ task heard
   # the hash of what it held then, the first read of each,
   # whether or not the trace saw it before (the trace keeps only
   # a file's FIRST observation in the process)
-  fork test
-    hook test, and(is-equal(kind, 'read'), not(trace-is-nothing(state.window)))
-    hold
-      fork test
-        hook test
-          and
-            or(ends-with(at, '.fate'), ends-with(at, '.term'), ends-with(at, '.tree'))
-            not(state.window.has(at))
-        hold
-          state.window.set(at, observe('read', at))
+  case and(is-equal(kind, 'read'), state.window-open)
+    case
+      and
+        or(ends-with(at, '.fate'), ends-with(at, '.term'), ends-with(at, '.tree'))
+        not(state.window.has(at))
+      state.window.set(at, observe('read', at))
 
 # start handing every observation here. Called once, before
 # stage0 loads
@@ -384,6 +459,7 @@ task begin-module
   like void
 
   save state.own, trace-set()
+  save state.own-open, true
 
 # the module's keys: its own observations, everything observed
 # outside a module so far, and the untrackable key once the
@@ -398,42 +474,36 @@ task end-module
 
   firm keys, trace-set()
 
-  walk trace-items(state.outside)
+  walk key-list(state.outside)
     take site, name key
     keys.add(key)
 
-  fork test
-    hook test, not(trace-is-nothing(state.own))
-    hold
-      walk trace-items(state.own)
-        take site, name key
-        keys.add(key)
+  case state.own-open
+    walk key-list(state.own)
+      take site, name key
+      keys.add(key)
 
-  save state.own, trace-nothing()
+  save state.own, trace-set()
+  save state.own-open, false
   firm never, untrackable()
   flex moved, false
 
-  walk trace-items(keys)
+  walk key-list(keys)
     take site, name key
 
-    fork test
-      hook test, is-equal(key, never)
-      hold turn next
+    case is-equal(key, never)
+      turn next
 
     firm op, key-op(key)
     firm path, key-path(key)
 
-    fork test
-      hook test, is-unequal(observe(op, path), state.seen.get(key))
-      hold
-        save moved, true
+    case is-unequal(observe(op, path), narrow-trace-text(state.seen.get(key)))
+      save moved, true
 
-        halt
+      halt
 
-  fork test
-    hook test, or(moved, state.seen.has(never))
-    hold
-      keys.add(never)
+  case or(moved, state.seen.has(never))
+    keys.add(never)
 
   back key-list(keys)
 
@@ -441,6 +511,7 @@ task open-window
   like void
 
   save state.window, trace-map()
+  save state.window-open, true
 
 # the `.tree` sources the closed compile read, each with the
 # hash of what it held then
@@ -449,12 +520,11 @@ task close-window
 
   flex read, state.window
 
-  fork test
-    hook test, trace-is-nothing(read read)
-    hold
-      save read, trace-map()
+  case not(state.window-open)
+    save read, trace-map()
 
-  save state.window, trace-nothing()
+  save state.window, trace-map()
+  save state.window-open, false
   back read read
 
 # A WORKER (port-build's THE JOBS). Each worker process has its
@@ -488,7 +558,7 @@ task sightings
     fork test
       hook test, is-unequal(key, never)
       hold
-        rows.push(trace-pair(key, state.seen.get(key)))
+        rows.push(trace-pair(key, narrow-trace-text(state.seen.get(key))))
 
   back
     make trace-sightings
@@ -514,7 +584,7 @@ task adopt
   firm never, untrackable()
   firm keys, trace-set()
 
-  walk trace-items(state.outside)
+  walk key-list(state.outside)
     take site, name key
     keys.add(key)
 
@@ -525,19 +595,27 @@ task adopt
 
   walk rows
     take site, name row
-    firm key, row.0
-    firm saw, row.1
+
+    flex key, ''
+    flex saw, ''
+
+    sift row
+      case list
+        like text
+        case is-above(row.length, 1)
+          save key, row.get(0)
+          save saw, row.get(1)
+      miss
+        turn next
+
     firm held, state.seen.get(key)
 
-    fork test
-      hook test, trace-is-nothing(held)
-      hold
+    fork
+      case trace-is-nothing(held)
         state.seen.set(key, saw)
       miss
-        fork test
-          hook test, is-unequal(held, saw)
-          hold
-            save moved, true
+        case is-unequal(narrow-trace-text(held), saw)
+          save moved, true
 
     keys.add(key)
 

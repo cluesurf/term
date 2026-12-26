@@ -731,19 +731,20 @@ task find-absolute-leak
   firm p-users, 'Users'
   firm p-home, list-join(make-two('home', ''), '/')
   firm p-priv, list-join(make-two('private', 'var'), '/')
+  firm p-priv-tmp, list-join(make-two('private', 'tmp'), '/')
   firm p-varf, list-join(make-two('var', 'folders'), '/')
 
-  fork test
+  case
     and
       not(text-contains(line, p-users))
       not(text-contains(line, p-home))
       not(text-contains(line, p-priv))
+      not(text-contains(line, p-priv-tmp))
       not(text-contains(line, p-varf))
-    hold
-      back
-        make hit-pos
-          bind found, false
-          bind at, 0
+    back
+      make hit-pos
+        bind found, false
+        bind at, 0
 
   flex n, rune-count(line)
   flex i, 0
@@ -771,6 +772,12 @@ task find-absolute-leak
               firm u-pref, list-join(make-three('', 'Users', ''), '/')
               firm h-pref, list-join(make-three('', 'home', ''), '/')
               firm pv-pref, list-join(make-three('', 'private', 'var'), '/')
+              flex pt-parts, make list
+              pt-parts.push('')
+              pt-parts.push('private')
+              pt-parts.push('tmp')
+              pt-parts.push('')
+              firm pt-pref, list-join(pt-parts, '/')
               firm vf-pref, list-join(make-three('', 'var', 'folders'), '/')
 
               fork test, starts-with(rest, u-pref)
@@ -805,13 +812,20 @@ task find-absolute-leak
                           save tok-end, scan-until-stop(line, add(i, 12))
                           save matched, true
                         miss
-                          fork test
-                            and
-                              starts-with(rest, vf-pref)
-                              word-end-ok(line, add(i, 12))
-                            hold
+                          fork
+                            case
+                              and
+                                starts-with(rest, vf-pref)
+                                word-end-ok(line, add(i, 12))
                               save tok-end, scan-until-stop(line, add(i, 12))
                               save matched, true
+                            case starts-with(rest, pt-pref)
+                              firm pt-after, add(i, 13)
+                              firm pt-end, scan-until-stop(line, pt-after)
+
+                              case is-above(pt-end, pt-after)
+                                save tok-end, pt-end
+                                save matched, true
         miss
           # Windows path: [A-Za-z]:(\\|/)+Users\b
           fork test
@@ -849,12 +863,16 @@ task find-absolute-leak
                       save tok-end, scan-until-stop(line, add(p, 5))
                       save matched, true
 
-      fork test, matched
-        hold
-          firm tok, substring(line, i, tok-end)
+      fork
+        case matched
+          firm tok
+            substring
+              bind value, line
+              bind start-index, i
+              bind end-index, tok-end
 
-          fork test, not(is-allowed(tok, allow))
-            hold
+          case not(is-readonly-macos-system-path(tok))
+            case or(is-machine-temp-subpath(tok), not(is-allowed(tok, allow)))
               back
                 make hit-pos
                   bind found, true
@@ -868,6 +886,83 @@ task find-absolute-leak
     make hit-pos
       bind found, false
       bind at, 0
+
+# Standard read-only macOS system paths (e.g. Seatbelt profile
+# rules for dyld / timezone / system databases) that carry zero
+# build-machine or user identity.
+task is-readonly-macos-system-path
+  take tok, like text
+  like boolean
+
+  flex db-parts, make list
+  db-parts.push('')
+  db-parts.push('private')
+  db-parts.push('var')
+  db-parts.push('db')
+  firm priv-var-db, list-join(db-parts, '/')
+
+  case or(is-equal(tok, priv-var-db), starts-with(tok, '{priv-var-db}/'))
+    back true
+
+  flex etc-parts, make list
+  etc-parts.push('')
+  etc-parts.push('private')
+  etc-parts.push('etc')
+  firm priv-etc, list-join(etc-parts, '/')
+
+  case or(is-equal(tok, priv-etc), starts-with(tok, '{priv-etc}/'))
+    back true
+
+  back false
+
+# Machine-specific temporary subpaths under macOS temp roots
+# that must never leak into a release payload even if a generic
+# root token appears in an allowlist.
+task is-machine-temp-subpath
+  take tok, like text
+  like boolean
+
+  flex tmp-parts, make list
+  tmp-parts.push('')
+  tmp-parts.push('private')
+  tmp-parts.push('tmp')
+  tmp-parts.push('')
+  firm priv-tmp-slash, list-join(tmp-parts, '/')
+
+  case
+    and
+      starts-with(tok, priv-tmp-slash)
+      is-above(rune-count(tok), rune-count(priv-tmp-slash))
+    back true
+
+  flex pvf-parts, make list
+  pvf-parts.push('')
+  pvf-parts.push('private')
+  pvf-parts.push('var')
+  pvf-parts.push('folders')
+  pvf-parts.push('')
+  firm priv-vf-slash, list-join(pvf-parts, '/')
+
+  case
+    and
+      starts-with(tok, priv-vf-slash)
+      is-above(rune-count(tok), rune-count(priv-vf-slash))
+    back true
+
+  flex vf-parts, make list
+  vf-parts.push('')
+  vf-parts.push('var')
+  vf-parts.push('folders')
+  vf-parts.push('')
+  firm vf-slash, list-join(vf-parts, '/')
+
+  case
+    and
+      starts-with(tok, vf-slash)
+      is-above(rune-count(tok), rune-count(vf-slash))
+    back true
+
+  back false
 
 task is-home-layout
   take tok, like text
@@ -1960,7 +2055,11 @@ task self-contained-command
     hold
       fail-usage 'no Term root at {root}'
 
-  firm tool-dir, path-join(root, list-join(make-two('task', 'term'), '/'))
+  firm fate-tool-dir, path-join(root, list-join(make-two('task', 'fate'), '/'))
+  flex tool-dir, fate-tool-dir
+
+  case not(is-dir-path(fate-tool-dir))
+    save tool-dir, path-join(root, list-join(make-two('task', 'term'), '/'))
   firm allow-file, path-join(tool-dir, 'self-contained.allow')
   firm baseline-file, path-join(tool-dir, 'self-contained.baseline.json')
   firm allow, read-allow(allow-file)

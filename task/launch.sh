@@ -23,12 +23,17 @@ if [ -n "${FATE_STDLIB:-}" ]; then
 fi
 
 FORCE_NODE=0
+FORCE_NODE_WORKERS=0
 PREFER_NATIVE=0
 NO_CACHE=0
 CPU_PROF=0
 LAUNCH_ENGINE_OVERRIDE="${FATE_LAUNCH_ENGINE:-${TERM_LAUNCH_ENGINE:-}}"
 if [ "$LAUNCH_ENGINE_OVERRIDE" = "node" ]; then
   FORCE_NODE=1
+fi
+NODE_WORKERS_OVERRIDE="${FATE_NODE_WORKERS:-${TERM_NODE_WORKERS:-}}"
+if [ "$NODE_WORKERS_OVERRIDE" = "1" ] || [ "$NODE_WORKERS_OVERRIDE" = "true" ]; then
+  FORCE_NODE_WORKERS=1
 fi
 LAUNCH_NATIVE_OVERRIDE="${FATE_LAUNCH_NATIVE:-${TERM_LAUNCH_NATIVE:-}}"
 if [ "$LAUNCH_NATIVE_OVERRIDE" = "1" ]; then
@@ -65,6 +70,11 @@ while [ $# -gt 0 ]; do
       SKIP_FLAGS=$((SKIP_FLAGS + 1))
       shift
       ;;
+    --node-workers)
+      FORCE_NODE_WORKERS=1
+      SKIP_FLAGS=$((SKIP_FLAGS + 1))
+      shift
+      ;;
     *)
       break
       ;;
@@ -72,12 +82,19 @@ while [ $# -gt 0 ]; do
 done
 
 if [ $# -lt 1 ]; then
-  echo "usage: sh task/launch.sh [--no-cache] [--native|--node] [--cpu-prof] <task name under task/> [argument ...]" >&2
+  echo "usage: sh task/launch.sh [--no-cache] [--native|--node] [--node-workers] [--cpu-prof] <task name under task/> [argument ...]" >&2
   exit 2
 fi
 
 NAME=$1
 shift
+
+for task_arg in "$@"; do
+  if [ "$task_arg" = "--node-workers" ]; then
+    FORCE_NODE_WORKERS=1
+    break
+  fi
+done
 
 # Node-hosted bootstrap tasks (`case node` / `role typescript` binds using stage0 `compile.mjs`, `esbuild`, and `tsx`)
 # must use the JS stage0 launcher even when `task/stage0.json` carries a hybrid `native_platforms` pin.
@@ -210,31 +227,67 @@ resolve_native_stage0() {
   return 1
 }
 
+probe_native_binary() {
+  candidate_bin="$1"
+  if [ -z "$candidate_bin" ] || [ ! -x "$candidate_bin" ]; then
+    return 1
+  fi
+  probe_out=$("$candidate_bin" --version 2>/dev/null || true)
+  if [ -n "$probe_out" ]; then
+    return 0
+  fi
+  return 1
+}
+
+resolve_native_driver() {
+  explicit_driver="${FATE_NATIVE_DRIVER:-${TERM_NATIVE_DRIVER:-}}"
+  if [ -n "$explicit_driver" ] && probe_native_binary "$explicit_driver"; then
+    printf '%s' "$explicit_driver"
+    return 0
+  fi
+  for rel_bin in "host/native/fate" "host/native/fate.exe" "host/native/term" "host/native/term.exe"; do
+    workspace_bin="$ROOT/$rel_bin"
+    if [ -x "$workspace_bin" ]; then
+      if [ ! -f "$ROOT/host/line.js" ] || ! [ "$ROOT/host/line.js" -nt "$workspace_bin" ]; then
+        if probe_native_binary "$workspace_bin"; then
+          printf '%s' "$workspace_bin"
+          return 0
+        fi
+      fi
+    fi
+  done
+  pinned_native=""
+  if pinned_native=$(resolve_native_stage0) && [ -n "$pinned_native" ] && probe_native_binary "$pinned_native"; then
+    printf '%s' "$pinned_native"
+    return 0
+  fi
+  return 1
+}
+
 if [ "$FORCE_NODE" != "1" ]; then
+  # 0. Explicit healthy FATE_NATIVE_DRIVER / TERM_NATIVE_DRIVER (for non-port-build tasks)
+  EXPLICIT_DRIVER="${FATE_NATIVE_DRIVER:-${TERM_NATIVE_DRIVER:-}}"
+  if [ "$NAME" != "port-build" ] && [ -n "$EXPLICIT_DRIVER" ] && [ -f "$TARGET" ] && probe_native_binary "$EXPLICIT_DRIVER"; then
+    export FATE_STAGE0="$EXPLICIT_DRIVER"
+    export TERM_STAGE0="$EXPLICIT_DRIVER"
+    exec "$EXPLICIT_DRIVER" run "$TARGET" -- "$@"
+  fi
+
   # 1. Workspace native binary (for non-port-build tasks, skipped if host/line.js is newer)
   if [ "$NAME" != "port-build" ] && [ -f "$TARGET" ]; then
-    if [ -x "$ROOT/host/native/fate" ] && ! [ "$ROOT/host/line.js" -nt "$ROOT/host/native/fate" ]; then
-      export FATE_STAGE0="$ROOT/host/native/fate"
-      export TERM_STAGE0="$ROOT/host/native/fate"
-      exec "$ROOT/host/native/fate" run "$TARGET" -- "$@"
-    elif [ -x "$ROOT/host/native/fate.exe" ] && ! [ "$ROOT/host/line.js" -nt "$ROOT/host/native/fate.exe" ]; then
-      export FATE_STAGE0="$ROOT/host/native/fate.exe"
-      export TERM_STAGE0="$ROOT/host/native/fate.exe"
-      exec "$ROOT/host/native/fate.exe" run "$TARGET" -- "$@"
-    elif [ -x "$ROOT/host/native/term" ] && ! [ "$ROOT/host/line.js" -nt "$ROOT/host/native/term" ]; then
-      export FATE_STAGE0="$ROOT/host/native/term"
-      export TERM_STAGE0="$ROOT/host/native/term"
-      exec "$ROOT/host/native/term" run "$TARGET" -- "$@"
-    elif [ -x "$ROOT/host/native/term.exe" ] && ! [ "$ROOT/host/line.js" -nt "$ROOT/host/native/term.exe" ]; then
-      export FATE_STAGE0="$ROOT/host/native/term.exe"
-      export TERM_STAGE0="$ROOT/host/native/term.exe"
-      exec "$ROOT/host/native/term.exe" run "$TARGET" -- "$@"
-    fi
+    for rel_bin in "host/native/fate" "host/native/fate.exe" "host/native/term" "host/native/term.exe"; do
+      workspace_bin="$ROOT/$rel_bin"
+      if [ -x "$workspace_bin" ] && ! [ "$ROOT/host/line.js" -nt "$workspace_bin" ] && probe_native_binary "$workspace_bin"; then
+        export FATE_STAGE0="$workspace_bin"
+        export TERM_STAGE0="$workspace_bin"
+        exec "$workspace_bin" run "$TARGET" -- "$@"
+      fi
+    done
   fi
 
   # 2. Verified pinned native stage0 binary
   NATIVE_STAGE0=""
-  if NATIVE_STAGE0=$(resolve_native_stage0) && [ -n "$NATIVE_STAGE0" ] && [ -f "$TARGET" ]; then
+  if NATIVE_STAGE0=$(resolve_native_stage0) && [ -n "$NATIVE_STAGE0" ] && [ -f "$TARGET" ] && probe_native_binary "$NATIVE_STAGE0"; then
     export FATE_STAGE0="$NATIVE_STAGE0"
     export TERM_STAGE0="$NATIVE_STAGE0"
     exec "$NATIVE_STAGE0" run "$TARGET" -- "$@"
@@ -255,8 +308,33 @@ if [ "$REQUIRE_NATIVE" = "1" ]; then
   exit 3
 fi
 
+# For port-build, propagate a verified fresh native Rust driver for parallel workers unless --node-workers is set
+if [ "$NAME" = "port-build" ]; then
+  if [ "$FORCE_NODE_WORKERS" = "1" ]; then
+    export FATE_NODE_WORKERS=1
+    unset FATE_NATIVE_DRIVER TERM_NATIVE_DRIVER
+  elif [ "$LAUNCH_ENGINE_OVERRIDE" != "node" ]; then
+    NATIVE_WORKER_DRIVER=""
+    if NATIVE_WORKER_DRIVER=$(resolve_native_driver) && [ -n "$NATIVE_WORKER_DRIVER" ]; then
+      export FATE_NATIVE_DRIVER="$NATIVE_WORKER_DRIVER"
+    fi
+  fi
+fi
+
 # 4. Optional last-resort bootstrap fallback (or explicit/required Node bootstrap tasks)
 if [ -f "$ROOT/task/launch.mjs" ] && command -v node >/dev/null 2>&1; then
+  if [ "$FORCE_NODE_WORKERS" = "1" ]; then
+    HAS_NODE_WORKERS_FLAG=0
+    for task_arg in "$@"; do
+      if [ "$task_arg" = "--node-workers" ]; then
+        HAS_NODE_WORKERS_FLAG=1
+        break
+      fi
+    done
+    if [ "$HAS_NODE_WORKERS_FLAG" = "0" ]; then
+      set -- "$@" --node-workers
+    fi
+  fi
   set -- "$NAME" "$@"
   if [ "$CPU_PROF" = "1" ]; then
     set -- --cpu-prof "$@"

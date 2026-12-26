@@ -1,0 +1,1620 @@
+# Tarjan-SCC multi-crate Cargo workspace partitioner, DAG
+# acyclicity verifier, cross-crate visibility promoter, and
+# declarative lace manifest emitters for Rust workspaces.
+
+load @fate/base/bytes
+  find byte-at-or
+  find from-text, name bytes-from-text
+  find length, name bytes-length
+  find slice, name bytes-slice
+  find to-text, name bytes-to-text
+
+load @fate/base/file/blocking
+  find exists, name path-exists
+  find list, name list-directory
+  find read, name read-file
+  find write-path
+
+load @fate/base/file/create
+  find make-folder
+
+load @fate/base/hash
+  find hash
+
+load @fate/base/list
+  find list
+
+load @fate/base/ordering
+  find from-numbers
+  find from-texts
+
+load @fate/base/path
+  find join, name path-join
+
+load @fate/base/text
+  find contains, name text-contains
+  find ends-with
+  find index-of
+  find split
+  find starts-with
+  find substring
+  find to-lower-case
+  find trim
+
+load ./cargo-config
+  find cargo-release-tuning
+
+# Directed dependency edge between two module or crate identifiers.
+form graph-edge
+  link from, like text
+  link to, like text
+
+# One Rust unit module discovered under a flat `src/` directory.
+form rust-unit-module
+  link file-name, like text
+  link name, like text
+  link deck-layer, like text
+  link source, like text
+  link byte-size, like number
+
+# One partitioned workspace library crate emitted under `crates/<name>/`.
+form workspace-crate-plan
+  link name, like text
+  link relative-path, like text
+  link deck-layer, like text
+  link topological-level, like number
+  link module-names, like list text
+  link dependencies, like list text
+  link external-dependencies, like list text
+
+# Outcome of verifying a Cargo workspace member graph is acyclic.
+form workspace-dag-check
+  link ok, like boolean
+  link crate-count, like number
+  link edge-count, like number
+  link topological-order, like list text
+  link cycle-members, like list text
+  link reason, like text
+
+# Outcome of partitioning a flat unit crate into a multi-crate Cargo workspace.
+form workspace-partition-result
+  link partitioned, like boolean
+  link crate-count, like number
+  link scc-count, like number
+  link members, like list text
+  link reason, like text
+
+# True when ASCII byte `code` can start a Rust identifier.
+task is-ascii-ident-start, mark private
+  take code, like number
+  like boolean
+
+  back
+    or
+      and is-minimum(code, 65), is-maximum(code, 90)
+      and is-minimum(code, 97), is-maximum(code, 122)
+      is-same(code, 95)
+
+# True when ASCII byte `code` can continue a Rust identifier.
+task is-ascii-ident-continue, mark private
+  take code, like number
+  like boolean
+
+  back
+    or
+      is-ascii-ident-start(code)
+      and is-minimum(code, 48), is-maximum(code, 57)
+
+# Collects unique Rust identifier references from one source in a
+# single O(N) pass over UTF-8 bytes, skipping comments and strings.
+task collect-rust-identifiers
+  take source, like text
+  like list text
+
+  firm raw, bytes-from-text(source)
+  firm total, bytes-length(raw)
+  flex index, 0
+  flex in-string, false
+  flex escaped, false
+  flex in-line-comment, false
+  flex block-comment-depth, 0
+  flex seen, like hash text, boolean
+    make hash
+  flex tokens, like list text
+    make list
+
+  walk case, is-below(index, total)
+    fall subtract(total, index)
+
+    firm octet
+      byte-at-or
+        bind value, raw
+        bind index
+        bind fallback, 0
+
+    case in-line-comment
+      case is-same(octet, 10)
+        save in-line-comment, false
+
+      save index, add(index, 1)
+      turn next
+
+    case is-above(block-comment-depth, 0)
+      firm next-octet
+        byte-at-or
+          bind value, raw
+          bind index, add(index, 1)
+          bind fallback, 0
+
+      fork
+        case and(is-same(octet, 47), is-same(next-octet, 42))
+          save block-comment-depth, add(block-comment-depth, 1)
+          save index, add(index, 2)
+        case and(is-same(octet, 42), is-same(next-octet, 47))
+          save block-comment-depth, subtract(block-comment-depth, 1)
+          save index, add(index, 2)
+        miss
+          save index, add(index, 1)
+
+      turn next
+
+    case in-string
+      fork
+        case escaped
+          save escaped, false
+        case is-same(octet, 92)
+          save escaped, true
+        case or(is-same(octet, 34), is-same(octet, 10))
+          save in-string, false
+
+      save index, add(index, 1)
+      turn next
+
+    firm peek
+      byte-at-or
+        bind value, raw
+        bind index, add(index, 1)
+        bind fallback, 0
+
+    case and(is-same(octet, 47), is-same(peek, 47))
+      save in-line-comment, true
+      save index, add(index, 2)
+      turn next
+
+    case and(is-same(octet, 47), is-same(peek, 42))
+      save block-comment-depth, 1
+      save index, add(index, 2)
+      turn next
+
+    case is-same(octet, 34)
+      save in-string, true
+      save index, add(index, 1)
+      turn next
+
+    case is-ascii-ident-start(octet)
+      firm start, index
+
+      save index, add(index, 1)
+
+      walk case, is-below(index, total)
+        fall subtract(total, index)
+
+        firm current
+          byte-at-or
+            bind value, raw
+            bind index
+            bind fallback, 0
+
+        case not(is-ascii-ident-continue(current))
+          halt
+
+        save index, add(index, 1)
+
+      firm slice-bytes
+        bytes-slice
+          bind value, raw
+          bind start
+          bind end, index
+      firm token, bytes-to-text(slice-bytes)
+
+      case not(seen.has(token))
+        seen.set(token, true)
+        tokens.push(token)
+
+      turn next
+
+    save index, add(index, 1)
+
+  back tokens
+
+# Extracts the leading Rust identifier from a short declaration tail using UTF-8 bytes.
+task leading-rust-identifier, mark private
+  take fragment, like text
+  like text
+
+  firm raw, bytes-from-text(fragment)
+  firm total, bytes-length(raw)
+
+  case is-same(total, 0)
+    back ''
+
+  firm first
+    byte-at-or
+      bind value, raw
+      bind index, 0
+      bind fallback, 0
+
+  case not(is-ascii-ident-start(first))
+    back ''
+
+  flex index, 1
+
+  walk case, is-below(index, total)
+    fall subtract(total, index)
+
+    firm current
+      byte-at-or
+        bind value, raw
+        bind index
+        bind fallback, 0
+
+    case not(is-ascii-ident-continue(current))
+      halt
+
+    save index, add(index, 1)
+
+  firm ident-bytes
+    bytes-slice
+      bind value, raw
+      bind start, 0
+      bind end, index
+
+  back bytes-to-text(ident-bytes)
+
+# Returns the top-level symbol declared by a trimmed Rust line, or empty text.
+task declared-rust-symbol, mark private
+  take trimmed-line, like text
+  like text
+
+  flex rest, trimmed-line
+
+  fork
+    case starts-with(rest, 'pub(crate) ')
+      save rest, substring(rest, 11)
+    case starts-with(rest, 'pub(super) ')
+      save rest, substring(rest, 11)
+    case starts-with(rest, 'pub ')
+      save rest, substring(rest, 4)
+
+  case starts-with(rest, 'async ')
+    save rest, substring(rest, 6)
+
+  case starts-with(rest, 'unsafe ')
+    save rest, substring(rest, 7)
+
+  firm keywords
+    make list
+      'fn ', 'struct ', 'enum ', 'type '
+      'const ', 'static ', 'trait ', 'macro_rules! '
+
+  walk keywords
+    take prefix
+
+    case starts-with(rest, prefix)
+      firm prefix-bytes, bytes-length(bytes-from-text(prefix))
+      firm tail, substring(rest, prefix-bytes)
+      back leading-rust-identifier(tail)
+
+  back ''
+
+# Promotes cross-crate top-level declarations in a library crate module to `pub`
+# so splitting flat unit modules across Cargo crates compiles cleanly.
+task promote-rust-module-visibility
+  take source, like text
+  like text
+
+  flex output-lines, like list text
+    make list
+  flex changed, false
+
+  walk split(source, '\n')
+    take raw-line
+    firm is-top-level, not(starts-with(raw-line, ' '))
+
+    case not(is-top-level)
+      output-lines.push(raw-line)
+      turn next
+
+    firm trimmed-line, raw-line.trim()
+
+    case
+      or
+        is-absent(trimmed-line)
+        starts-with(trimmed-line, '//')
+        starts-with(trimmed-line, '#')
+        starts-with(trimmed-line, 'impl ')
+        starts-with(trimmed-line, 'impl<')
+        starts-with(trimmed-line, 'use ')
+        starts-with(trimmed-line, 'pub ')
+        starts-with(trimmed-line, 'fn main(')
+        starts-with(trimmed-line, 'async fn main(')
+        starts-with(trimmed-line, 'macro_rules!')
+
+      output-lines.push(raw-line)
+      turn next
+
+    case starts-with(trimmed-line, 'pub(crate) ')
+      output-lines.push('pub {substring(trimmed-line, 11)}')
+      save changed, true
+      turn next
+
+    case starts-with(trimmed-line, 'pub(super) ')
+      output-lines.push('pub {substring(trimmed-line, 11)}')
+      save changed, true
+      turn next
+
+    firm is-declarator
+      or
+        starts-with(trimmed-line, 'fn ')
+        starts-with(trimmed-line, 'async fn ')
+        starts-with(trimmed-line, 'unsafe fn ')
+        starts-with(trimmed-line, 'struct ')
+        starts-with(trimmed-line, 'enum ')
+        starts-with(trimmed-line, 'type ')
+        starts-with(trimmed-line, 'const ')
+        starts-with(trimmed-line, 'static ')
+        starts-with(trimmed-line, 'trait ')
+
+    fork
+      case is-declarator
+        output-lines.push('pub {trimmed-line}')
+        save changed, true
+      miss
+        output-lines.push(raw-line)
+
+  case not(changed)
+    back source
+
+  back output-lines.join('\n')
+
+# Sanitizes an arbitrary module or layer name into a valid Rust Cargo crate identifier.
+task sanitize-crate-identifier, mark private
+  take raw-name, like text
+  like text
+
+  firm lowered, to-lower-case(raw-name.trim())
+  firm raw, bytes-from-text(lowered)
+  firm total, bytes-length(raw)
+  flex parts, like list text
+    make list
+  flex index, 0
+
+  walk case, is-below(index, total)
+    fall subtract(total, index)
+
+    firm octet
+      byte-at-or
+        bind value, raw
+        bind index
+        bind fallback, 0
+    firm ok
+      or
+        and
+          is-minimum(octet, 97)
+          is-maximum(octet, 122)
+        and is-minimum(octet, 48), is-maximum(octet, 57)
+        is-same(octet, 95)
+
+    fork
+      case ok
+        firm single
+          bytes-slice
+            bind value, raw
+            bind start, index
+            bind end, add(index, 1)
+
+        parts.push(bytes-to-text(single))
+      miss
+        parts.push('_')
+
+    save index, add(index, 1)
+
+  firm joined, parts.join('')
+
+  case is-absent(joined)
+    back 'fate_unit'
+
+  firm first
+    byte-at-or
+      bind value, bytes-from-text(joined)
+      bind index, 0
+      bind fallback, 95
+
+  case and(is-minimum(first, 48), is-maximum(first, 57))
+    back 'u_{joined}'
+
+  back joined
+
+# Infers the logical repository deck layer (`fate_base`, `fate_parser`,
+# `fate_compiler`, `fate_command`, or `fate_unit`) for a Rust unit file.
+task infer-module-deck-layer
+  take file-name, like text
+  take source, like text
+  like text
+
+  firm lowered-file, to-lower-case(file-name)
+  firm header-limit, 512
+  firm raw, bytes-from-text(source)
+  firm raw-length, bytes-length(raw)
+  flex slice-end, raw-length
+
+  case is-above(slice-end, header-limit)
+    save slice-end, header-limit
+
+  firm header-bytes
+    bytes-slice
+      bind value, raw
+      bind start, 0
+      bind end, slice-end
+  firm lowered-head, to-lower-case(bytes-to-text(header-bytes))
+  firm combined, '{lowered-file}\n{lowered-head}'
+
+  case
+    or
+      text-contains(combined, 'deck/base/')
+      text-contains(combined, '@fate/base')
+      starts-with(lowered-file, 'base_')
+
+    back 'fate_base'
+
+  case
+    or
+      text-contains(combined, '/parser/')
+      text-contains(combined, 'deck/grammar/')
+      text-contains(combined, 'parser_')
+
+    back 'fate_parser'
+
+  case
+    or
+      text-contains(combined, 'deck/compiler/')
+      text-contains(combined, '@fate/compiler')
+      starts-with(lowered-file, 'compiler_')
+
+    back 'fate_compiler'
+
+  case
+    or
+      text-contains(combined, 'deck/command/')
+      text-contains(combined, '@fate/command')
+      starts-with(lowered-file, 'command_')
+
+    back 'fate_command'
+
+  back 'fate_unit'
+
+# Iterative O(V+E) Tarjan's Strongly Connected Components algorithm.
+# Returns components in reverse topological order (leaves/dependencies first,
+# dependents later), with each component's node names sorted deterministically.
+task tarjan-strongly-connected-components
+  take nodes, like list text
+  take edges, like list graph-edge
+  like list list(text)
+
+  firm sorted-nodes, nodes.sort(from-texts)
+  firm node-count, sorted-nodes.length
+
+  case is-same(node-count, 0)
+    back make list
+
+  flex id-by-name, like hash text, number
+    make hash
+  flex adjacency, like list list(number)
+    make list
+  flex disc, like list number
+    make list
+  flex low, like list number
+    make list
+  flex on-stack, like list boolean
+    make list
+
+  flex node-index, 0
+
+  walk sorted-nodes
+    take node-name
+    id-by-name.set(node-name, node-index)
+
+    flex empty-neighbors, like list number
+      make list
+
+    adjacency.push(empty-neighbors)
+    disc.push(-1)
+    low.push(-1)
+    on-stack.push(false)
+    save node-index, add(node-index, 1)
+
+  flex seen-edge, like hash text, boolean
+    make hash
+
+  walk edges
+    take edge
+
+    case
+      and
+        id-by-name.has(edge.from)
+        id-by-name.has(edge.to)
+
+      firm from-id, id-by-name.get-or(edge.from, -1)
+      firm to-id, id-by-name.get-or(edge.to, -1)
+
+      case
+        and
+          is-minimum(from-id, 0)
+          is-minimum(to-id, 0)
+          is-different(from-id, to-id)
+
+        firm edge-key, '{from-id}->{to-id}'
+
+        case not(seen-edge.has(edge-key))
+          seen-edge.set(edge-key, true)
+
+          firm neighbors, adjacency.get(from-id)
+
+          neighbors.push(to-id)
+
+  # Sort each adjacency list for deterministic visitation order.
+  flex adjacency-index, 0
+
+  walk case, is-below(adjacency-index, node-count)
+    fall subtract(node-count, adjacency-index)
+
+    firm sorted-neighbors
+      adjacency.get(adjacency-index).sort(from-numbers)
+
+    adjacency.set(adjacency-index, sorted-neighbors)
+    save adjacency-index, add(adjacency-index, 1)
+
+  flex components, like list list(text)
+    make list
+  flex scc-stack, like list number
+    make list
+  flex frame-node, like list number
+    make list
+  flex frame-edge, like list number
+    make list
+  flex next-time, 0
+  # Bound total iterative steps cleanly by 4 * (V + E + 1).
+  firm step-limit, multiply(add(add(node-count, edges.length), 2), 6)
+  flex start-node, 0
+
+  walk case, is-below(start-node, node-count)
+    fall subtract(node-count, start-node)
+
+    case is-minimum(disc.get(start-node), 0)
+      save start-node, add(start-node, 1)
+      turn next
+
+    disc.set(start-node, next-time)
+    low.set(start-node, next-time)
+    save next-time, add(next-time, 1)
+    scc-stack.push(start-node)
+    on-stack.set(start-node, true)
+    frame-node.push(start-node)
+    frame-edge.push(0)
+
+    flex steps, 0
+
+    walk case
+      and
+        is-present(frame-node)
+        is-below(steps, step-limit)
+
+      fall subtract(step-limit, steps)
+
+      save steps, add(steps, 1)
+
+      firm top-index, subtract(frame-node.length, 1)
+      firm current, frame-node.get(top-index)
+      firm edge-cursor, frame-edge.get(top-index)
+      firm neighbors, adjacency.get(current)
+
+      fork
+        case is-below(edge-cursor, neighbors.length)
+          frame-edge.set(top-index, add(edge-cursor, 1))
+
+          firm neighbor, neighbors.get(edge-cursor)
+
+          fork
+            case is-below(disc.get(neighbor), 0)
+              disc.set(neighbor, next-time)
+              low.set(neighbor, next-time)
+              save next-time, add(next-time, 1)
+              scc-stack.push(neighbor)
+              on-stack.set(neighbor, true)
+              frame-node.push(neighbor)
+              frame-edge.push(0)
+            case on-stack.get(neighbor)
+              firm neighbor-disc, disc.get(neighbor)
+
+              case is-below(neighbor-disc, low.get(current))
+                low.set(current, neighbor-disc)
+        miss
+          frame-node.pop()
+          frame-edge.pop()
+
+          case is-same(low.get(current), disc.get(current))
+            flex component, like list text
+              make list
+            flex pop-steps, 0
+
+            walk case
+              and
+                is-present(scc-stack)
+                is-below(pop-steps, node-count)
+
+              fall subtract(node-count, pop-steps)
+
+              save pop-steps, add(pop-steps, 1)
+
+              firm member-id, scc-stack.pop()
+
+              on-stack.set(member-id, false)
+              component.push(sorted-nodes.get(member-id))
+
+              case is-same(member-id, current)
+                halt
+
+            components.push(component.sort(from-texts))
+
+          case is-present(frame-node)
+            firm parent-index, subtract(frame-node.length, 1)
+            firm parent-id, frame-node.get(parent-index)
+            firm current-low, low.get(current)
+
+            case is-below(current-low, low.get(parent-id))
+              low.set(parent-id, current-low)
+
+    save start-node, add(start-node, 1)
+
+  back components
+
+# Kahn's O(V+E) topological sort verifier proving a workspace crate graph is
+# strictly acyclic before handing it to Cargo.
+task verify-crate-dag-acyclic
+  take crate-names, like list text
+  take edges, like list graph-edge
+  like workspace-dag-check
+
+  firm sorted-crates, crate-names.sort(from-texts)
+  firm total, sorted-crates.length
+  flex in-degree, like hash text, number
+    make hash
+  flex dependents, like hash text, list(text)
+    make hash
+
+  walk sorted-crates
+    take name
+    in-degree.set(name, 0)
+
+    flex empty-list, like list text
+      make list
+
+    dependents.set(name, empty-list)
+
+  flex seen-edge, like hash text, boolean
+    make hash
+  flex unique-edge-count, 0
+
+  walk edges
+    take edge
+
+    case and(in-degree.has(edge.from), in-degree.has(edge.to))
+      case is-same(edge.from, edge.to)
+        flex self-cycle, like list, like text
+          make list
+
+        self-cycle.push(edge.from)
+
+        back
+          make workspace-dag-check
+            bind ok, false
+            bind crate-count, total
+            bind edge-count, add(unique-edge-count, 1)
+            bind topological-order, make list
+            bind cycle-members, self-cycle
+            bind reason, 'self-dependency cycle on crate {edge.from}'
+
+      firm key, '{edge.from}->{edge.to}'
+
+      case not(seen-edge.has(key))
+        seen-edge.set(key, true)
+        save unique-edge-count, add(unique-edge-count, 1)
+
+        # Edge `from -> to` means `from` depends on `to`, so
+        # `to` must build before `from`.
+        in-degree.set(edge.from, add(in-degree.get-or(edge.from, 0), 1))
+
+        firm target-dependents, dependents.get-or(edge.to, make list)
+
+        target-dependents.push(edge.from)
+        dependents.set(edge.to, target-dependents)
+
+  flex queue, like list text
+    make list
+
+  walk sorted-crates
+    take name
+
+    case is-same(in-degree.get-or(name, 0), 0)
+      queue.push(name)
+
+  flex ordered, like list text
+    make list
+  flex head, 0
+
+  walk case, and(is-below(head, queue.length), is-below(head, add(total, 1)))
+    fall subtract(add(total, 1), head)
+
+    firm current, queue.get(head)
+    save head, add(head, 1)
+    ordered.push(current)
+
+    firm next-list, dependents.get-or(current, make list).sort(from-texts)
+
+    walk next-list
+      take dependent
+      firm updated, subtract(in-degree.get-or(dependent, 0), 1)
+
+      in-degree.set(dependent, updated)
+
+      case is-same(updated, 0)
+        queue.push(dependent)
+
+  case is-same(ordered.length, total)
+    back
+      make workspace-dag-check
+        bind ok, true
+        bind crate-count, total
+        bind edge-count, unique-edge-count
+        bind topological-order, ordered
+        bind cycle-members, make list
+        bind reason, ''
+
+  flex cycle-members, like list text
+    make list
+
+  walk sorted-crates
+    take name
+
+    case is-above(in-degree.get-or(name, 0), 0)
+      cycle-members.push(name)
+
+  back
+    make workspace-dag-check
+      bind ok, false
+      bind crate-count, total
+      bind edge-count, unique-edge-count
+      bind topological-order, ordered
+      bind cycle-members
+      bind reason
+        'cyclic Cargo workspace dependency among: {cycle-members.join(', ')}'
+
+# Parses local path dependency names from one member crate `Cargo.toml`.
+task parse-member-path-dependencies, mark private
+  take manifest-text, like text
+  like list text
+
+  flex dependencies, like list text
+    make list
+  flex in-dependencies, false
+
+  walk split(manifest-text, '\n')
+    take raw-line
+    firm trimmed-line, raw-line.trim()
+
+    case
+      or
+        is-absent(trimmed-line)
+        starts-with(trimmed-line, '#')
+
+      turn next
+
+    case starts-with(trimmed-line, '[')
+      save in-dependencies, is-same(trimmed-line, '[dependencies]')
+      turn next
+
+    case
+      and
+        in-dependencies
+        text-contains(trimmed-line, 'path =')
+
+      firm equals-index, index-of(trimmed-line, '=')
+
+      case is-above(equals-index, 0)
+        firm dependency-slice
+          substring
+            bind value, trimmed-line
+            bind start-index, 0
+            bind end-index, equals-index
+        firm dependency-name, dependency-slice.trim()
+
+        case is-present(dependency-name)
+          dependencies.push(dependency-name)
+
+  back dependencies
+
+# Verifies that every member crate in an emitted Cargo workspace forms a
+# strictly acyclic DAG (O(V+E) Kahn verification).
+task verify-emitted-workspace-dag
+  take crate-directory, like text
+  like workspace-dag-check
+
+  flex crate-names, like list text
+    make list
+  flex edges, like list graph-edge
+    make list
+  flex member-directories, like list text
+    make list
+
+  firm runtime-directory, path-join(crate-directory, 'term_runtime')
+
+  case path-exists(path-join(runtime-directory, 'Cargo.toml'))
+    member-directories.push(runtime-directory)
+
+  firm shims-directory, path-join(crate-directory, 'term_shims')
+
+  case path-exists(path-join(shims-directory, 'Cargo.toml'))
+    member-directories.push(shims-directory)
+
+  firm crates-root, path-join(crate-directory, 'crates')
+
+  case path-exists(crates-root)
+    flex entries, like list
+      make list
+    flex list-failed, false
+
+    risk
+      save entries, list-directory(crates-root)
+
+      hook halt
+        take ignored-problem
+
+        save list-failed, true
+
+    walk entries
+      take entry
+
+      sift entry.kind
+        case directory
+          firm member-directory, path-join(crates-root, entry.name)
+
+          case path-exists(path-join(member-directory, 'Cargo.toml'))
+            member-directories.push(member-directory)
+        case file
+          turn next
+        case link
+          turn next
+        case other
+          turn next
+
+  walk member-directories
+    take member-directory
+    firm manifest-path, path-join(member-directory, 'Cargo.toml')
+    firm manifest-text, read-file(manifest-path)
+    flex member-name, ''
+    flex in-package, false
+
+    walk split(manifest-text, '\n')
+      take raw-line
+      firm trimmed-line, raw-line.trim()
+
+      case is-same(trimmed-line, '[package]')
+        save in-package, true
+        turn next
+
+      case and(in-package, starts-with(trimmed-line, '['))
+        save in-package, false
+        turn next
+
+      case
+        and
+          in-package
+          starts-with(trimmed-line, 'name')
+
+        firm open-quote, index-of(trimmed-line, '"')
+
+        case is-minimum(open-quote, 0)
+          firm close-quote
+            index-of
+              bind value, trimmed-line
+              bind search, '"'
+              bind start-index, add(open-quote, 1)
+
+          case is-above(close-quote, open-quote)
+            save member-name
+              substring
+                bind value, trimmed-line
+                bind start-index, add(open-quote, 1)
+                bind end-index, close-quote
+
+            halt
+
+    case is-present(member-name)
+      crate-names.push(member-name)
+
+      walk parse-member-path-dependencies(manifest-text)
+        take dependency
+        edges.push
+          make graph-edge
+            bind from, member-name
+            bind to, dependency
+
+  back verify-crate-dag-acyclic(crate-names, edges)
+
+# Declarative lace renderer for one partitioned member crate `Cargo.toml`.
+lace render-member-cargo-manifest, mark private
+  mark braces, 2
+  take plan, like workspace-crate-plan
+  take has-runtime, like boolean
+  take has-shims, like boolean
+
+  '[package]'
+  line
+  'name = "{{plan.name}}"'
+  line
+  'version = "0.1.0"'
+  line
+  'edition = "2021"'
+  line
+  line
+  '[lib]'
+  line
+  'path = "src/lib.rs"'
+  line
+  line
+  '[dependencies]'
+  line
+
+  case has-runtime
+    'term_runtime = { path = "../../term_runtime" }'
+    line
+
+  case has-shims
+    'term_shims = { path = "../../term_shims" }'
+    line
+
+  walk plan.dependencies
+    take dependency-name
+    '{{dependency-name}} = { path = "../{{dependency-name}}" }'
+    line
+
+  walk plan.external-dependencies
+    take external-line
+    '{{external-line}}'
+    line
+
+# Declarative lace renderer for one partitioned member crate `src/lib.rs`.
+lace render-member-lib-source, mark private
+  take plan, like workspace-crate-plan
+  take has-runtime, like boolean
+  take has-shims, like boolean
+
+  '#![allow(unused_imports, dead_code, unused_variables, unused_mut)]'
+  line
+
+  case has-runtime
+    '#[allow(unused_imports)]'
+    line
+    'pub use term_runtime::*;'
+    line
+
+  case has-shims
+    '#[allow(unused_imports)]'
+    line
+    'pub use term_shims::*;'
+    line
+
+  walk plan.dependencies
+    take dependency-name
+    '#[allow(unused_imports)]'
+    line
+    'pub use {dependency-name}::*;'
+    line
+
+  line
+
+  walk plan.module-names
+    take module-name
+    'include!("{module-name}.rs");'
+    line
+
+# Declarative lace renderer for root `[workspace]` + `[package]` `Cargo.toml`.
+lace render-root-workspace-manifest, mark private
+  mark braces, 2
+  take binary-name, like text
+  take member-paths, like list text
+  take crate-names, like list text
+  take external-dependencies, like list text
+  take has-runtime, like boolean
+  take has-shims, like boolean
+  take tuning, like cargo-release-tuning
+
+  '[workspace]'
+  line
+  'members = ['
+  line
+  indent 2
+    walk member-paths
+      take member-path
+      '"{{member-path}}",'
+      line
+  ']'
+  line
+  'resolver = "2"'
+  line
+  line
+  '[package]'
+  line
+  'name = "{{binary-name}}"'
+  line
+  'version = "0.1.0"'
+  line
+  'edition = "2021"'
+  line
+  line
+  '[[bin]]'
+  line
+  'name = "{{binary-name}}"'
+  line
+  'path = "src/main.rs"'
+  line
+  line
+  '[dependencies]'
+  line
+
+  case has-runtime
+    'term_runtime = { path = "term_runtime" }'
+    line
+
+  case has-shims
+    'term_shims = { path = "term_shims" }'
+    line
+
+  walk crate-names
+    take crate-name
+    '{{crate-name}} = { path = "crates/{{crate-name}}" }'
+    line
+
+  walk external-dependencies
+    take external-line
+    '{{external-line}}'
+    line
+
+  line
+  '[profile.release]'
+  line
+  'opt-level = {{tuning.optimization-level}}'
+  line
+  'lto = {{tuning.lto}}'
+  line
+  'codegen-units = {{tuning.codegen-units}}'
+  line
+  'panic = "{{tuning.panic-mode}}"'
+  line
+  'strip = "{{tuning.strip}}"'
+  line
+
+# Extracts non-path external dependency lines from an existing root Cargo.toml.
+task extract-external-dependency-lines, mark private
+  take manifest-text, like text
+  like list text
+
+  flex external, like list text
+    make list
+  flex in-dependencies, false
+
+  walk split(manifest-text, '\n')
+    take raw-line
+    firm trimmed-line, raw-line.trim()
+
+    case
+      or
+        is-absent(trimmed-line)
+        starts-with(trimmed-line, '#')
+
+      turn next
+
+    case starts-with(trimmed-line, '[')
+      save in-dependencies, is-same(trimmed-line, '[dependencies]')
+      turn next
+
+    case
+      and
+        in-dependencies
+        not(text-contains(trimmed-line, 'path ='))
+
+      external.push(trimmed-line)
+
+  back external.sort(from-texts)
+
+# Partitions flat `src/*.rs` unit files (included from `src/main.rs`)
+# into a layered, Tarjan-SCC acyclic multi-crate Cargo workspace
+# under `crates/`, preserving the root binary at
+# `target/.../release/<binary>`.
+task partition-flat-units-to-workspace
+  take crate-directory, like text
+  take binary-name, like text
+  take tuning, like cargo-release-tuning
+  like workspace-partition-result
+
+  firm crates-directory, path-join(crate-directory, 'crates')
+
+  case path-exists(crates-directory)
+    back
+      make workspace-partition-result
+        bind partitioned, false
+        bind crate-count, 0
+        bind scc-count, 0
+        bind members, make list
+        bind reason, 'workspace already contains crates/'
+
+  firm source-directory, path-join(crate-directory, 'src')
+  firm main-path, path-join(source-directory, 'main.rs')
+
+  case not(path-exists(main-path))
+    back
+      make workspace-partition-result
+        bind partitioned, false
+        bind crate-count, 0
+        bind scc-count, 0
+        bind members, make list
+        bind reason, 'missing src/main.rs'
+
+  flex unit-modules, like list rust-unit-module
+    make list
+  flex module-by-name, like hash text, rust-unit-module
+    make hash
+  flex entries, like list
+    make list
+  flex source-list-failed, false
+
+  risk
+    save entries, list-directory(source-directory)
+
+    hook halt
+      take ignored-problem
+
+      save source-list-failed, true
+
+  walk entries
+    take entry
+
+    sift entry.kind
+      case file
+        case
+          and
+            ends-with(entry.name, '.rs')
+            is-different(entry.name, 'main.rs')
+
+          firm full-path, path-join(source-directory, entry.name)
+          firm source-text, read-file(full-path)
+          firm stem-length, subtract(bytes-length(bytes-from-text(entry.name)), 3)
+          firm unit-name
+            substring
+              bind value, entry.name
+              bind start-index, 0
+              bind end-index, stem-length
+          firm layer, infer-module-deck-layer(entry.name, source-text)
+          firm unit-record
+            make rust-unit-module
+              bind file-name, entry.name
+              bind name, unit-name
+              bind deck-layer, layer
+              bind source, source-text
+              bind byte-size, bytes-length(bytes-from-text(source-text))
+
+          unit-modules.push(unit-record)
+          module-by-name.set(unit-name, unit-record)
+      case directory
+        turn next
+      case link
+        turn next
+      case other
+        turn next
+
+  case is-maximum(unit-modules.length, 1)
+    back
+      make workspace-partition-result
+        bind partitioned, false
+        bind crate-count, 0
+        bind scc-count, 0
+        bind members, make list
+        bind reason, 'fewer than 2 flat unit modules under src/'
+
+  # Build O(N) symbol-owner index and inter-module dependency edges.
+  flex owner-of, like hash text, text
+    make hash
+  flex module-names, like list text
+    make list
+
+  walk unit-modules
+    take unit-module
+    module-names.push(unit-module.name)
+
+    walk split(unit-module.source, '\n')
+      take raw-line
+      firm trimmed-line, raw-line.trim()
+
+      case
+        or
+          is-absent(trimmed-line)
+          starts-with(trimmed-line, '//')
+          starts-with(trimmed-line, '#')
+
+        turn next
+
+      firm symbol, declared-rust-symbol(trimmed-line)
+
+      case
+        and
+          is-present(symbol)
+          not(owner-of.has(symbol))
+
+        owner-of.set(symbol, unit-module.name)
+
+  flex unit-edges, like list graph-edge
+    make list
+  flex seen-unit-edge, like hash text, boolean
+    make hash
+
+  walk unit-modules
+    take unit-module
+
+    walk collect-rust-identifiers(unit-module.source)
+      take identifier
+
+      case owner-of.has(identifier)
+        firm target-module, owner-of.get-or(identifier, '')
+
+        case
+          and
+            is-present(target-module)
+            is-different(target-module, unit-module.name)
+
+          firm key, '{unit-module.name}->{target-module}'
+
+          case not(seen-unit-edge.has(key))
+            seen-unit-edge.set(key, true)
+
+            unit-edges.push
+              make graph-edge
+                bind from, unit-module.name
+                bind to, target-module
+
+  firm sccs
+    tarjan-strongly-connected-components(module-names, unit-edges)
+
+  # Map each module to its SCC index and compute SCC topological depth.
+  flex scc-of-module, like hash text, number
+    make hash
+  flex scc-index, 0
+
+  walk sccs
+    take component
+
+    walk component
+      take module-name
+      scc-of-module.set(module-name, scc-index)
+
+    save scc-index, add(scc-index, 1)
+
+  # Compute per-SCC direct SCC dependencies and topological depth.
+  firm scc-count, sccs.length
+  flex scc-dependencies, like list list(number)
+    make list
+  flex scc-level, like list number
+    make list
+  flex scc-layer, like list text
+    make list
+  flex initial-index, 0
+
+  walk case
+    and
+      is-below(initial-index, scc-count)
+      is-below(initial-index, sccs.length)
+
+    fall subtract(scc-count, initial-index)
+
+    flex empty-dependency-ids, like list number
+      make list
+
+    scc-dependencies.push(empty-dependency-ids)
+    scc-level.push(0)
+
+    firm first-module, sccs.get(initial-index).get(0)
+    firm fallback-unit
+      make rust-unit-module
+        bind file-name, ''
+        bind name, ''
+        bind deck-layer, 'fate_unit'
+        bind source, ''
+        bind byte-size, 0
+    firm first-record, module-by-name.get-or(first-module, fallback-unit)
+
+    scc-layer.push(first-record.deck-layer)
+    save initial-index, add(initial-index, 1)
+
+  flex seen-scc-edge, like hash text, boolean
+    make hash
+
+  walk unit-edges
+    take edge
+    firm from-scc, scc-of-module.get-or(edge.from, -1)
+    firm to-scc, scc-of-module.get-or(edge.to, -1)
+
+    case
+      and
+        is-minimum(from-scc, 0)
+        is-minimum(to-scc, 0)
+        is-different(from-scc, to-scc)
+
+      firm scc-key, '{from-scc}->{to-scc}'
+
+      case not(seen-scc-edge.has(scc-key))
+        seen-scc-edge.set(scc-key, true)
+        scc-dependencies.get(from-scc).push(to-scc)
+
+  # Because Tarjan outputs components in reverse topological order
+  # (dependencies first), a single forward pass computes exact
+  # topological levels in O(V+E).
+  flex level-index, 0
+
+  walk case
+    and
+      is-below(level-index, scc-count)
+      is-below(level-index, scc-dependencies.length)
+
+    fall subtract(scc-count, level-index)
+
+    flex maximum-level, 0
+
+    walk scc-dependencies.get(level-index)
+      take dependency-scc
+
+      firm candidate, add(scc-level.get(dependency-scc), 1)
+
+      case is-above(candidate, maximum-level)
+        save maximum-level, candidate
+
+    scc-level.set(level-index, maximum-level)
+
+    save level-index, add(level-index, 1)
+
+  # Coalesce SCCs sharing the same (deck-layer, topological-level) bucket.
+  # Because distinct SCCs at the same topological level have zero directed
+  # paths between them, coalescing within each level is cycle-free.
+  flex bucket-order, like list text
+    make list
+  flex bucket-modules, like hash text, list(text)
+    make hash
+  flex bucket-level, like hash text, number
+    make hash
+  flex bucket-layer, like hash text, text
+    make hash
+  flex module-to-bucket, like hash text, text
+    make hash
+  flex assign-index, 0
+
+  walk case
+    and
+      is-below(assign-index, scc-count)
+      is-below(assign-index, sccs.length)
+
+    fall subtract(scc-count, assign-index)
+
+    firm layer-name, scc-layer.get(assign-index)
+    firm level-number, scc-level.get(assign-index)
+
+    firm bucket-name
+      sanitize-crate-identifier('{layer-name}_l{level-number}')
+
+    case not(bucket-modules.has(bucket-name))
+      bucket-order.push(bucket-name)
+
+      flex fresh-modules, like list text
+        make list
+
+      bucket-modules.set(bucket-name, fresh-modules)
+      bucket-level.set(bucket-name, level-number)
+      bucket-layer.set(bucket-name, layer-name)
+
+    firm target-modules, bucket-modules.get-or(bucket-name, make list)
+
+    walk sccs.get(assign-index)
+      take module-name
+
+      target-modules.push(module-name)
+      module-to-bucket.set(module-name, bucket-name)
+
+    bucket-modules.set(bucket-name, target-modules)
+
+    save assign-index, add(assign-index, 1)
+
+  firm sorted-buckets, bucket-order.sort(from-texts)
+  flex crate-edges, like list graph-edge
+    make list
+  flex crate-dependencies-map, like hash text, list(text)
+    make hash
+  flex seen-crate-edge, like hash text, boolean
+    make hash
+
+  walk sorted-buckets
+    take crate-name
+    flex empty-dependencies, like list text
+      make list
+
+    crate-dependencies-map.set(crate-name, empty-dependencies)
+
+  walk unit-edges
+    take edge
+    firm from-crate, module-to-bucket.get-or(edge.from, '')
+    firm to-crate, module-to-bucket.get-or(edge.to, '')
+
+    case
+      and
+        is-present(from-crate)
+        is-present(to-crate)
+        is-different(from-crate, to-crate)
+
+      firm key, '{from-crate}->{to-crate}'
+
+      case not(seen-crate-edge.has(key))
+        seen-crate-edge.set(key, true)
+
+        crate-edges.push
+          make graph-edge
+            bind from, from-crate
+            bind to, to-crate
+
+        firm dependencies-list
+          crate-dependencies-map.get-or(from-crate, make list)
+
+        dependencies-list.push(to-crate)
+        crate-dependencies-map.set(from-crate, dependencies-list)
+
+  firm dag-check, verify-crate-dag-acyclic(sorted-buckets, crate-edges)
+
+  case not(dag-check.ok)
+    back
+      make workspace-partition-result
+        bind partitioned, false
+        bind crate-count, 0
+        bind scc-count, sccs.length
+        bind members, make list
+        bind reason, dag-check.reason
+
+  firm root-cargo-path, path-join(crate-directory, 'Cargo.toml')
+  firm root-cargo-text, read-file(root-cargo-path)
+  firm external-dependencies
+    extract-external-dependency-lines(root-cargo-text)
+  firm has-runtime
+    path-exists(path-join(crate-directory, 'term_runtime/Cargo.toml'))
+  firm has-shims
+    path-exists(path-join(crate-directory, 'term_shims/Cargo.toml'))
+
+  flex member-paths, like list text
+    make list
+
+  case has-runtime
+    member-paths.push('term_runtime')
+
+  case has-shims
+    member-paths.push('term_shims')
+
+  make-folder(crates-directory)
+
+  walk sorted-buckets
+    take crate-name
+    firm member-relative, 'crates/{crate-name}'
+
+    member-paths.push(member-relative)
+
+    firm member-directory, path-join(crate-directory, member-relative)
+    firm member-source, path-join(member-directory, 'src')
+
+    make-folder(member-source)
+
+    firm crate-modules
+      bucket-modules.get-or(crate-name, make list).sort(from-texts)
+    firm crate-dependencies
+      crate-dependencies-map.get-or(crate-name, make list).sort(from-texts)
+    firm plan
+      make workspace-crate-plan
+        bind name, crate-name
+        bind relative-path, member-relative
+        bind deck-layer, bucket-layer.get-or(crate-name, 'fate_unit')
+        bind topological-level, bucket-level.get-or(crate-name, 0)
+        bind module-names, crate-modules
+        bind dependencies, crate-dependencies
+        bind external-dependencies
+
+    firm member-manifest
+      render-member-cargo-manifest
+        bind plan
+        bind has-runtime
+        bind has-shims
+    firm member-lib
+      render-member-lib-source
+        bind plan
+        bind has-runtime
+        bind has-shims
+
+    write-path(path-join(member-directory, 'Cargo.toml'), member-manifest)
+    write-path(path-join(member-source, 'lib.rs'), member-lib)
+
+    walk crate-modules
+      take module-name
+      firm fallback-unit
+        make rust-unit-module
+          bind file-name, '{module-name}.rs'
+          bind name, module-name
+          bind deck-layer, 'fate_unit'
+          bind source, ''
+          bind byte-size, 0
+      firm unit-record, module-by-name.get-or(module-name, fallback-unit)
+      firm promoted, promote-rust-module-visibility(unit-record.source)
+
+      write-path(path-join(member-source, '{module-name}.rs'), promoted)
+
+  # Rewrite root `src/main.rs` to import every partitioned member crate instead
+  # of flat `include!("<mod>.rs")` statements.
+  firm original-main, read-file(main-path)
+  flex main-lines, like list text
+    make list
+
+  walk split(original-main, '\n')
+    take raw-line
+    firm trimmed-line, raw-line.trim()
+
+    case
+      and
+        starts-with(trimmed-line, 'include!("')
+        ends-with(trimmed-line, '.rs");')
+
+      turn next
+
+    main-lines.push(raw-line)
+
+  flex use-lines, like list text
+    make list
+
+  use-lines.push '#![allow(unused_imports, dead_code, unused_variables, unused_mut)]'
+
+  walk sorted-buckets
+    take crate-name
+    use-lines.push('pub use {crate-name}::*;')
+
+  firm updated-main, '{use-lines.join('\n')}\n\n{main-lines.join('\n')}\n'
+
+  write-path(main-path, updated-main)
+
+  firm sorted-members, member-paths.sort(from-texts)
+  firm updated-root-manifest
+    render-root-workspace-manifest
+      bind binary-name
+      bind member-paths, sorted-members
+      bind crate-names, sorted-buckets
+      bind external-dependencies
+      bind has-runtime
+      bind has-shims
+      bind tuning
+
+  write-path(root-cargo-path, updated-root-manifest)
+
+  back
+    make workspace-partition-result
+      bind partitioned, true
+      bind crate-count, sorted-buckets.length
+      bind scc-count, sccs.length
+      bind members, sorted-members
+      bind reason, ''

@@ -30,10 +30,6 @@ load @fate/base/path
   find join, name path-join
   find resolve-path
 
-load @fate/base/file/blocking
-  find exists, name path-exists
-  find read, name read-file
-
 load @fate/base/file/create
   find make-folder
 
@@ -41,9 +37,22 @@ load @fate/base/file/remove
   find remove-all
 
 load @fate/base/bytes
+  find length, name bytes-length
   find to-text, name bytes-to-text
 
+load @fate/base/cryptography/digest
+  find digest-sha256-bytes-text
+
+load @fate/base/file/blocking
+  find exists, name path-exists
+  find read, name read-file
+  find read-bytes
+
+load @fate/base/hash
+  find hash
+
 load @fate/base/text
+  find split
   find trim
 
 load @fate/base/list
@@ -55,6 +64,18 @@ load @fate/base/uuid
 load ../lib/root
   find term-root, name term-base-directory
   find host-native-term
+
+load ./emit-cache
+  find compute-compiler-emit-digest
+  find compute-module-emit-cache-key
+  find read-cached-module-rust
+  find resolve-emit-cache-configuration
+  find store-cached-module-rust
+
+load ./parallel-emit
+  find emit-modules-parallel
+  find module-emit-job
+  find resolve-emit-jobs
 
 task extension-for-target, mark private
   take target, like text
@@ -71,45 +92,198 @@ task extension-for-target, mark private
 
   back ''
 
-task emit-module
+task emit-module, mark async
   take target, like text
   take file, like text
-  like void
+  take files, like text
+  take output-directory, like text
+  take emit-cache, like text
+  take no-emit-cache, like boolean
+  take jobs, like number
 
   firm normalized-target, trim(target)
   firm extension, extension-for-target(normalized-target)
+  firm trimmed-file, trim(file)
+  firm trimmed-files, trim(files)
 
-  fork test, or(is-equal(extension, ''), is-equal(trim(file), ''))
-    hold
-      error 'usage: term run task/native/emit.fate -- emit --target <rust|swift|kotlin|node|browser> --file <path/to/module.fate>'
-      exit 2
+  case or(is-absent(extension), and(is-absent(trimmed-file), is-absent(trimmed-files)))
+    error 'usage: fate run task/native/emit.fate -- emit --target <rust|swift|kotlin|node|browser> --file <path/to/module.fate> [--files a,b --output-directory <dir> --emit-cache <dir> --no-emit-cache --jobs <n>]'
+    exit 2
 
   firm base-directory, term-base-directory()
-  firm resolved-file, resolve-path(directory(), file)
+  firm binary, host-native-term()
+  firm cache-configuration
+    resolve-emit-cache-configuration
+      bind repository-root, base-directory
+      bind caller-directory, directory()
+      bind requested-directory, emit-cache
+      bind no-emit-cache, no-emit-cache
+  firm use-rust-cache, and(is-same(normalized-target, 'rust'), cache-configuration.enabled)
 
-  fork test, not(path-exists(resolved-file))
-    hold
-      error 'native-emit: file not found: {resolved-file}'
+  # Batch parallel Rust emission mode when `--files` is supplied.
+  case is-present(trimmed-files)
+    case is-different(normalized-target, 'rust')
+      error 'native-emit: --files batch mode currently supports --target rust'
+      exit 2
+
+    firm target-output-dir
+      resolve-path(directory(), trim(output-directory))
+
+    case is-absent(trim(output-directory))
+      error 'native-emit: --files requires --output-directory <dir>'
+      exit 2
+
+    make-folder(target-output-dir)
+
+    flex binary-hash, ''
+
+    case path-exists(binary)
+      fork
+        mark unsafe
+        save binary-hash, digest-sha256-bytes-text(read-bytes(binary))
+
+      halt take
+        take ignored-problem
+        save binary-hash, ''
+
+    firm compiler-digest
+      compute-compiler-emit-digest
+        bind repository-root, base-directory
+        bind builder-artifact-hash, binary-hash
+        bind toolchain, ''
+    flex batch-jobs, like list, like module-emit-job
+      make list
+    flex slot-index, 0
+
+    walk split(trimmed-files, ',')
+      take raw-entry
+      firm cleaned, trim(raw-entry)
+
+      case is-absent(cleaned)
+        turn next
+
+      firm resolved-entry, resolve-path(directory(), cleaned)
+
+      case not(path-exists(resolved-entry))
+        error 'native-emit: file not found: {resolved-entry}'
+        exit 1
+
+      firm raw-bytes, read-bytes(resolved-entry)
+      firm source-hash, digest-sha256-bytes-text(raw-bytes)
+      firm empty-deps, like list, like text
+        make list
+      firm module-key
+        compute-module-emit-cache-key
+          bind compiler-digest, compiler-digest
+          bind module-id, resolved-entry
+          bind source-hash, source-hash
+          bind dependency-hashes, empty-deps
+          bind target-flags, 'single-module-rust'
+      firm out-file, path-join(target-output-dir, 'module_{slot-index}.rs')
+
+      batch-jobs.push
+        make module-emit-job
+          bind slot-index, slot-index
+          bind id, resolved-entry
+          bind source-path, resolved-entry
+          bind output-path, out-file
+          bind cache-key, module-key
+          bind byte-size, bytes-length(raw-bytes)
+
+      save slot-index, add(slot-index, 1)
+
+    firm empty-prefix, like list, like text
+      make list
+    firm worker-environment
+      like hash
+        like text
+        like text
+      make hash
+    firm working-directory, path-join(path-join(base-directory, 'deck'), 'base')
+    firm summary
+      emit-modules-parallel
+        bind jobs, batch-jobs
+        bind builder-executable, binary
+        bind builder-prefix-arguments, empty-prefix
+        bind working-directory, working-directory
+        bind environment, worker-environment
+        bind cache-directory, cache-configuration.directory
+        bind use-cache, use-rust-cache
+        bind requested-jobs, resolve-emit-jobs(jobs)
+        bind parallel-threshold, 2
+        wait true
+
+    log 'native-emit: emit cache: {summary.cache-hits} hits, {summary.cache-misses} misses (jobs={summary.jobs-used})'
+
+    case is-above(summary.failed-modules.length, 0)
+      error 'native-emit: failed modules: {summary.failed-modules.join(', ')}'
       exit 1
 
+    back
+
+  firm resolved-file, resolve-path(directory(), trimmed-file)
+
+  case not(path-exists(resolved-file))
+    error 'native-emit: file not found: {resolved-file}'
+    exit 1
+
+  flex single-cache-key, ''
+
+  case use-rust-cache
+    flex binary-hash, ''
+
+    case path-exists(binary)
+      fork
+        mark unsafe
+        save binary-hash, digest-sha256-bytes-text(read-bytes(binary))
+
+      halt take
+        take ignored-problem
+        save binary-hash, ''
+
+    firm compiler-digest
+      compute-compiler-emit-digest
+        bind repository-root, base-directory
+        bind builder-artifact-hash, binary-hash
+        bind toolchain, ''
+    firm source-hash, digest-sha256-bytes-text(read-bytes(resolved-file))
+    firm empty-deps, like list, like text
+      make list
+
+    save single-cache-key
+      compute-module-emit-cache-key
+        bind compiler-digest, compiler-digest
+        bind module-id, resolved-file
+        bind source-hash, source-hash
+        bind dependency-hashes, empty-deps
+        bind target-flags, 'single-module-rust'
+
+    firm cached-body
+      read-cached-module-rust(cache-configuration.directory, single-cache-key)
+
+    case is-present(cached-body)
+      log cached-body
+      back
+
   firm scratch-directory
-    path-join path-join(path-join(base-directory, 'tmp'), 'native-emit-single')
+    path-join
+      path-join(path-join(base-directory, 'tmp'), 'native-emit-single')
       'emit-{read-current-process().id}-{version4()}'
 
-  make-folder scratch-directory
+  make-folder(scratch-directory)
 
   firm output-file, path-join(scratch-directory, 'module.{extension}')
-  firm binary, host-native-term()
-  flex arguments, make list
+  flex arguments, like list, like text
+    make list
 
-  arguments.push 'build'
-  arguments.push '--emit'
-  arguments.push normalized-target
-  arguments.push resolved-file
-  arguments.push '--output'
-  arguments.push output-file
-  arguments.push '--color'
-  arguments.push 'never'
+  arguments.push('build')
+  arguments.push('--emit')
+  arguments.push(normalized-target)
+  arguments.push(resolved-file)
+  arguments.push('--output')
+  arguments.push(output-file)
+  arguments.push('--color')
+  arguments.push('never')
 
   firm working-directory, path-join(path-join(base-directory, 'deck'), 'base')
 
@@ -119,54 +293,87 @@ task emit-module
 
   fork
     mark unsafe
-    firm ran, run-wait(binary, arguments, '', working-directory)
+    firm ran
+      run-wait
+        bind command, binary
+        bind argument-list, arguments
+        bind input, ''
+        bind directory, working-directory
     save ran-code, ran.code
     save stderr-text, trim(bytes-to-text(ran.error))
     save stdout-text, trim(bytes-to-text(ran.output))
 
   halt take
     take problem
-    remove-all scratch-directory
+    remove-all(scratch-directory)
     error 'native-emit: failed to execute {binary}: {problem}'
     exit 1
 
-  fork test, is-unequal(stderr-text, '')
-    hold
-      error stderr-text
+  case is-present(stderr-text)
+    error stderr-text
 
-  fork test, path-exists(output-file)
-    hold
-      firm emitted, read-file(output-file)
+  case path-exists(output-file)
+    firm emitted, read-file(output-file)
 
-      remove-all scratch-directory
-      log emitted
+    remove-all(scratch-directory)
 
-      fork test, is-unequal(ran-code, 0)
-        hold
-          exit ran-code
+    case and(use-rust-cache, is-same(ran-code, 0), is-present(single-cache-key))
+      store-cached-module-rust
+        bind cache-directory, cache-configuration.directory
+        bind cache-key, single-cache-key
+        bind module-id, resolved-file
+        bind rust-source, emitted
 
-      back
+    log emitted
 
-  remove-all scratch-directory
+    case is-different(ran-code, 0)
+      exit ran-code
 
-  fork test, is-unequal(stdout-text, '')
-    hold
-      error stdout-text
+    back
+
+  remove-all(scratch-directory)
+
+  case is-present(stdout-text)
+    error stdout-text
 
   error 'native-emit: compiler exited {ran-code} without writing {output-file}'
   exit 1
 
-# Emit a module for rust, swift, kotlin, node, or browser to
-# stdout
+# Emit a module (or parallel Rust batch) for rust, swift, kotlin, node, or browser
 hook emit
   # Target backend: rust | swift | kotlin | node | browser
   take target
     like text
     bind ''
 
-  # Path to the .term module to emit
+  # Path to the .fate module to emit
   take file
     like text
     bind ''
+
+  # Optional comma-separated list of .fate modules for parallel Rust emission
+  take files
+    like text
+    bind ''
+
+  # Output directory used with --files batch mode
+  take output-directory
+    like text
+    bind ''
+
+  # Content-addressed Rust emit cache directory override
+  take emit-cache
+    like text
+    bind ''
+
+  # Disable content-addressed Rust emit caching
+  take no-emit-cache
+    like boolean
+    bind code false
+
+  # Parallel worker count for --files Rust emission (0 = auto cores)
+  take jobs
+    like number
+    bind code 0
 
   task emit-module

@@ -1,0 +1,2485 @@
+# Shared result forms, dispatch table, diagnostics, coercions,
+# and AST/path utilities for type inference.
+
+load @fate/base/list
+  find list
+  find get
+  find contains
+
+load @fate/base/maybe
+  find maybe
+
+load @fate/base/text
+  find index-of
+  find substring
+  find starts-with
+  find rune-count
+  find rune-at
+
+load @fate/compiler/parser/diagnostic
+  find diagnose
+  find diagnostic-input
+  find diagnostic-name
+  find span
+
+load @fate/compiler/compile/node
+  find type
+  find expression
+  find statement
+  find field-value
+  find function-param
+  find generic-param
+  find unknown-type
+  find expression-span
+
+load @fate/compiler/compile/type-text
+  find show-type
+
+load @fate/compiler/check/scheme
+  find scheme
+
+load @fate/compiler/check/substitution
+  find snapshot-substitution
+  find commit-substitution
+  find rollback-substitution
+  find unify-types-deep
+  find unify-types-invariant
+  find is-form-subtype
+
+load @fate/compiler/check/type/transform
+  find map-type-children
+
+load ./state
+  find infer-state
+  find hole
+  find arrangement
+  find task-signature
+  find instantiate
+  find instantiate-held
+  find bound-scheme
+  find fresh-variable
+  find resolve-held
+  find unfold-held
+  find unify-at
+  find expect
+  find seed-given-type
+  find assigns-name
+
+# Callback dispatch table breaking mutual recursion across the
+# inferring submodules.
+form infer-dispatch
+  link infer-expression
+    like task
+      take st, like infer-state
+      take node, like expression
+      take env, like hash text, scheme
+      like inferred
+
+  link infer-wanted
+    like task
+      take st, like infer-state
+      take node, like expression
+      take wanted, like maybe, like type
+      take env, like hash text, scheme
+      like inferred
+
+  link check-body
+    like task
+      take st, like infer-state
+      take body, like list statement
+      take env, like hash text, scheme
+      take result, like type
+      like list statement
+
+  link check-body-at
+    like task
+      take st, like infer-state
+      take body, like list statement
+      take env, like hash text, scheme
+      take result, like type
+      take in-tail, like boolean
+      like list statement
+
+task dispatch-infer-expression
+  take dispatch, like infer-dispatch
+  take st, like infer-state
+  take node, like expression
+  take env, like hash text, scheme
+  like inferred
+
+  back dispatch.infer-expression(st, node, env)
+
+task dispatch-infer-wanted
+  take dispatch, like infer-dispatch
+  take st, like infer-state
+  take node, like expression
+  take wanted, like maybe, like type
+  take env, like hash text, scheme
+  like inferred
+
+  back dispatch.infer-wanted(st, node, wanted, env)
+
+task dispatch-check-body
+  take dispatch, like infer-dispatch
+  take st, like infer-state
+  take body, like list statement
+  take env, like hash text, scheme
+  take result, like type
+  like list statement
+
+  back dispatch.check-body(st, body, env, result)
+
+task dispatch-check-body-at
+  take dispatch, like infer-dispatch
+  take st, like infer-state
+  take body, like list statement
+  take env, like hash text, scheme
+  take result, like type
+  take in-tail, like boolean
+  like list statement
+
+  back dispatch.check-body-at(st, body, env, result, in-tail)
+
+# ---- what the cluster answers ----
+# an expression's type, and the node to keep where it stood (a
+# construction a lean call became, a call an operator became, or
+# the node itself)
+form inferred
+  link type, like type
+  link node, like expression
+
+# whether a narrowing task narrowed, and the statement to keep
+form narrowed
+  link narrows, like boolean
+  link node, like statement
+
+# a call's arguments put in place: the node to keep (a lean head
+# that named a form becomes a construction) and the positions
+# that stand in for a required argument the call left out
+form arranged
+  link node, like expression
+  link arrangement, like arrangement
+
+# outcome of resolving a dotted member call
+# (`receiver.method(...)`)
+form member-bind-result
+  link node, like expression
+  link handled, like boolean
+  link result-type, like type
+
+# a single flow-sensitive narrowing learned from a condition
+# branch
+form narrowing-fact
+  case variant-fact
+    link path, like text
+    link variant, like text
+  case type-fact
+    link local-name, like text
+    link narrowed-type, like type
+
+# Deterministic constraint-based specificity score for one
+# overload candidate. Higher exact/narrowed/bound counts and
+# fewer coercions or arity slack win.
+form overload-score
+  link feasible, like boolean
+  link exact-count, like number
+  link narrowed-count, like number
+  link generic-count, like number
+  link coercion-count, like number
+  link bound-count, like number
+  link arity-slack, like number
+  link minimum-tier, like number
+
+# a single surface value-index equation `left == right`
+form surface-index-equation
+  link left, like expression
+  link right, like expression
+
+# result of unifying a match subject's value indices against a
+# variant's output indices
+form surface-index-unification
+  link compatible, like boolean
+  link substitutions, like hash text, expression
+
+# ---- a call's arguments (part 6) ----
+# a call's arguments and their names, as one lean adjustment
+# leaves them
+form labelled
+  link args, like list expression
+  link names, like list text
+
+# ---- small helpers ----
+# a diagnostic in the current file
+task say
+  take st, like infer-state
+  take kind, like diagnostic-name
+  take at, like span
+  take message, like text
+
+  flex input
+    make diagnostic-input
+      bind file, st.current-file
+      bind span, at
+      bind message, make some, message
+
+  st.diagnostics.push(diagnose(kind, input))
+
+# the same, with a hint
+task say-hinted
+  take st, like infer-state
+  take kind, like diagnostic-name
+  take at, like span
+  take message, like text
+  take hint, like text
+
+  flex input
+    make diagnostic-input
+      bind file, st.current-file
+      bind span, at
+      bind message, make some, message
+      bind hint, make some, hint
+
+  st.diagnostics.push(diagnose(kind, input))
+
+task make-missing-argument-hole
+  take call-span, like span
+  take message-text, like text
+  like expression
+
+  back
+    make expression.hole
+      bind name, 'draft-hole'
+      bind span, call-span
+      bind type, make none
+      bind deferred, true
+      bind place-row, 0
+      bind hole-code, 'missing-argument'
+      bind hole-message, message-text
+      bind hole-hint, 'supply the missing argument'
+
+# the answer of an inference: a type and the node to keep
+task inferred-of
+  take found-type, like type
+  take kept, like expression
+  like inferred
+
+  back
+    make inferred
+      bind type, found-type
+      bind node, kept
+
+# a function type of these parameters and result
+task function-of
+  take params, like list, like type
+  take found-result, like type
+  like type
+
+  back
+    make type.function
+      bind params
+      bind result, found-result
+
+# a function type carrying outer effects when present (A2)
+task function-of-effects
+  take params, like list, like type
+  take found-result, like type
+  take effect-entries, like list text
+  like type
+
+  flex copied-effects, make list
+
+  walk effect-entries
+    take effect-name
+
+    copied-effects.push(effect-name)
+
+  flex built
+    make type.function
+      bind params
+      bind result, found-result
+
+  sift built
+    case function
+      case is-above(copied-effects.length, 0)
+        save built.effects, copied-effects
+    miss save built, built
+
+  back built
+
+# a scheme of no generalized variables, for one environment
+# entry, numbered as its own binding (decision 052)
+task plain-scheme
+  take st, like infer-state
+  take given, like type
+  like scheme
+
+  flex no-vars, make list
+
+  back
+    bound-scheme
+      bind st
+      bind vars, no-vars
+      bind given
+
+# recursively zonk every type variable inside `ty` so
+# conditional `suit` matching sees concrete nested args while
+# preserving width, value-args, effects, param-names, and alias
+# via canonical `map-type-children` (A2)
+task resolve-deep
+  take st, like infer-state
+  take ty, like type
+  like type
+  # roam-reason: walks resolved type trees via map-type-children
+  # callback recursion
+  mark roam
+
+  flex cur, resolve-held(st, ty)
+
+  back
+    map-type-children cur
+      task
+        take child, like type
+        like type
+
+        back resolve-deep(st, child)
+
+# whether an expression is the unit placeholder
+task is-unit-expression
+  take given, like expression
+  like boolean
+
+  sift given
+    case unit
+      back true
+    miss back false
+
+# whether an expression benefits from an expected contextual
+# type (collections, closures, overloaded constructions, and
+# conditional expressions)
+task is-contextual-expression
+  take node, like expression
+  like boolean
+
+  sift node
+    case array
+      back true
+    case map
+      back true
+    case closure
+      back true
+    case record
+      back true
+    case conditional
+      back true
+    miss back false
+
+# whether an expression is a list or hash literal, the two a
+# place's wanted type can reach (decision 011 of term/compiler)
+task is-made-in-place
+  take node, like expression
+  like boolean
+
+  sift node
+    case array
+      back true
+    case map
+      back true
+    miss back false
+
+# THE TYPE A CALL'S ARGUMENT WANTS, at its position, read off
+# the callee's signature instantiated for it
+task wanted-of-argument
+  take st, like infer-state
+  take name, like text
+  take env, like hash text, scheme
+  take at, like number
+  like maybe, like type
+
+  case
+    or
+      is-absent(name)
+      env.has(name)
+      not(st.functions.has(name))
+      st.method-names.has(name)
+
+    back make none
+
+  flex declared, st.functions.get(name)
+
+  case not(is-below(at, declared.params.length))
+    back make none
+
+  flex instance, instantiate(declared, st.sub)
+  flex param, get(instance.params, at)
+
+  back make some, param
+
+# whether a type is `unknown` or `dynamic`, or a list or hash
+# holding one at any depth
+task holds-loose, mark private
+  take st, like infer-state
+  take given, like type
+  like boolean
+
+  flex held, resolve-held(st, given)
+
+  sift held
+    case unknown
+      back true
+    case dynamic
+      back true
+    case array
+      take element
+      back holds-loose(st, element)
+
+    case map
+      take key
+      take value
+      back or(holds-loose(st, key), holds-loose(st, value))
+
+    miss back false
+
+# whether a type is a hash holding `unknown` or `dynamic` at any
+# depth
+task is-loose-hash, mark private
+  take st, like infer-state
+  take given, like type
+  like boolean
+
+  sift given
+    case map
+      back holds-loose(st, given)
+    miss back false
+
+# snapshot only active local/shadowed bindings for a typed hole
+# inside a body (O(|locals|) instead of cloning the full
+# O(|env|) module environment)
+task snapshot-local-env
+  take st, like infer-state
+  take env, like hash text, scheme
+  like hash text, scheme
+
+  flex out, make hash
+
+  walk st.local-keys
+    take key
+
+    case env.has(key)
+      case out.has(key)
+        out.remove(key)
+
+      save out.{key}, env.get(key)
+
+  back out
+
+# an environment copied, its entries in their order
+task copy-env
+  take env, like hash text, scheme
+  like hash text, scheme
+
+  flex out, make hash
+
+  walk env.keys()
+    take key
+
+    save out.{key}, env.get(key)
+
+  back out
+
+# a shallow copy of a text-to-text narrowing map
+task copy-text-hash
+  take source, like hash text, text
+  like hash text, text
+
+  flex out, make hash
+
+  walk source.keys()
+    take key
+
+    save out.{key}, source.get(key)
+
+  back out
+
+# a shallow copy of a text-to-type narrowing map
+task copy-type-hash
+  take source
+    like hash
+      like text
+      like type
+  like hash
+    like text
+    like type
+
+  flex out, make hash
+
+  walk source.keys()
+    take key
+
+    save out.{key}, source.get(key)
+
+  back out
+
+# drop any narrowing from `survived` that disappeared or changed
+# during a branch
+task intersect-narrowing
+  take st, like infer-state
+  take survived, like hash text, text
+  like hash text, text
+
+  flex out, make hash
+
+  walk survived.keys()
+    take key
+
+    case
+      and
+        st.narrowing.has(key)
+        is-equal(st.narrowing.get(key), survived.get(key))
+
+      save out.{key}, survived.get(key)
+
+  back out
+
+# a text of a list, `''` past its end (`names[i] ?? ''`)
+task text-at
+  take values, like list text
+  take at, like number
+  like text
+
+  case
+    and
+      is-minimum(at, 0)
+      is-below(at, values.length)
+
+    back get(values, at)
+
+  back ''
+
+# a flag of a list, false past its end
+task flag-at
+  take values, like list boolean
+  take at, like number
+  like boolean
+
+  case
+    and
+      is-minimum(at, 0)
+      is-below(at, values.length)
+
+    back get(values, at)
+
+  back false
+
+# where a text first stands in a list, -1 where it does not
+task text-position-in
+  take values, like list text
+  take value, like text
+  like number
+
+  flex at, 0
+
+  walk values
+    take one
+
+    case is-equal(one, value)
+      back at
+
+    save at, add(at, 1)
+
+  back -1
+
+# a signature's parameter type at a position, the gradual
+# unknown past its end (`params[i] ?? unknownType()`)
+task param-at
+  take signature, like task-signature
+  take at, like number
+  like type
+
+  case
+    and
+      is-minimum(at, 0)
+      is-below(at, signature.params.length)
+
+    back get(signature.params, at)
+
+  back unknown-type()
+
+# a signature's default at a position, none past its end
+task fallback-at
+  take signature, like task-signature
+  take at, like number
+  like maybe expression
+
+  case
+    and
+      is-minimum(at, 0)
+      is-below(at, signature.fallbacks.length)
+
+    back get(signature.fallbacks, at)
+
+  back make none
+
+# a call's argument names as written, copied (traps T003)
+task written-names
+  take node, like expression
+  like list text
+
+  flex out, make list
+
+  sift node
+    case call
+      take callee, name names-called
+      take args, name names-given
+      take span, name names-at
+      take type, name names-type
+      take names, name names-written
+
+      walk names-written
+        take one
+
+        out.push(one)
+
+    miss flex nothing, 0
+
+  back out
+
+# a list of expressions with one position replaced
+task expressions-with
+  take values, like list expression
+  take at, like number
+  take value, like expression
+  like list expression
+
+  flex out, make list
+  flex index, 0
+
+  walk values
+    take one
+
+    fork
+      case is-equal(index, at)
+        out.push(value)
+      miss
+        out.push(one)
+
+    save index, add(index, 1)
+
+  back out
+
+# a list of flags with one position replaced
+task flags-with
+  take values, like list boolean
+  take at, like number
+  take value, like boolean
+  like list boolean
+
+  flex out, make list
+  flex index, 0
+
+  walk values
+    take one
+
+    fork
+      case is-equal(index, at)
+        out.push(value)
+      miss
+        out.push(one)
+
+    save index, add(index, 1)
+
+  back out
+
+# a list of texts with one position set, `''` filling any gap
+# before it (an assignment past a JavaScript array's end)
+task texts-with
+  take values, like list text
+  take at, like number
+  take value, like text
+  like list text
+
+  flex out, make list
+  flex index, 0
+
+  walk values
+    take one
+
+    fork
+      case is-equal(index, at)
+        out.push(value)
+      miss
+        out.push(one)
+
+    save index, add(index, 1)
+
+  walk case, is-maximum(index, at)
+    fork
+      case is-equal(index, at)
+        out.push(value)
+      miss
+        out.push('')
+
+    save index, add(index, 1)
+
+  back out
+
+# expressions inserted at a position, as `splice(at, 0, ...)`
+# does: past the end, at the end
+task expressions-spliced
+  take values, like list expression
+  take at, like number
+  take inserted, like list expression
+  like list expression
+
+  flex out, make list
+  flex index, 0
+
+  walk values
+    take one
+
+    case is-equal(index, at)
+      walk inserted
+        take added
+
+        out.push(added)
+
+    out.push(one)
+
+    save index, add(index, 1)
+
+  case is-maximum(values.length, at)
+    walk inserted
+      take added
+
+      out.push(added)
+
+  back out
+
+# texts inserted at a position, as `splice(at, 0, ...)` does
+task texts-spliced
+  take values, like list text
+  take at, like number
+  take inserted, like list text
+  like list text
+
+  flex out, make list
+  flex index, 0
+
+  walk values
+    take one
+
+    case is-equal(index, at)
+      walk inserted
+        take added
+
+        out.push(added)
+
+    out.push(one)
+
+    save index, add(index, 1)
+
+  case is-maximum(values.length, at)
+    walk inserted
+      take added
+
+      out.push(added)
+
+  back out
+
+# a call's callee, the node itself for anything else
+task callee-of
+  take node, like expression
+  like expression
+
+  sift node
+    case call
+      take callee, name called
+      back called
+    miss back node
+
+# a call's arguments
+task arguments-of
+  take node, like expression
+  like list expression
+
+  sift node
+    case call
+      take callee, name called
+      take args, name given
+      back given
+
+    miss back make list
+
+# the name a call's callee is a variable of, `''` for any other
+# callee
+task callee-name
+  take node, like expression
+  like text
+
+  flex called, callee-of(node)
+
+  sift called
+    case variable
+      take name, name called-name
+      back called-name
+    miss back ''
+
+# a variable's name changed where it stands
+task renamed-variable
+  take given, like expression
+  take new-name, like text
+  like expression
+
+  sift given
+    case variable
+      save given.name, new-name
+    miss flex nothing, 0
+
+  back given
+
+# a call with its callee changed
+task with-callee
+  take node, like expression
+  take called, like expression
+  like expression
+
+  sift node
+    case call
+      save node.callee, called
+    miss flex nothing, 0
+
+  back node
+
+# a call with its arguments changed
+task with-arguments
+  take node, like expression
+  take given, like list expression
+  like expression
+
+  sift node
+    case call
+      save node.args, given
+    miss flex nothing, 0
+
+  back node
+
+task call-spreads
+  take node, like expression
+  like list boolean
+
+  flex out, make list
+
+  sift node
+    case call
+      take spreads, name written-spreads
+
+      walk written-spreads
+        take one
+
+        out.push(one)
+
+    miss flex nothing, 0
+
+  back out
+
+task has-any-spread
+  take node, like expression
+  like boolean
+
+  walk call-spreads(node)
+    take flag
+
+    case flag
+      back true
+
+  back false
+
+task without-spreads
+  take node, like expression
+  like expression
+
+  sift node
+    case call
+      flex no-spreads, make list
+      save node.spreads, no-spreads
+    miss flex nothing, 0
+
+  back node
+
+task refuse-unexpected-spreads
+  take st, like infer-state
+  take args, like list expression
+  take spreads, like list boolean
+  take callee-label, like text
+
+  flex at, 0
+
+  walk spreads
+    take flag
+
+    case and(flag, is-below(at, args.length))
+      say st
+        make type-mismatch
+        expression-span(get(args, at))
+        '"rest" spread can only be passed to a parameter marked "mark rest" ({callee-label} has no rest parameter)'
+
+    save at, add(at, 1)
+
+task pack-rest-value
+  take rest-items, like list expression
+  take rest-spreads, like list boolean
+  take call-span, like span
+  like expression
+
+  case is-equal(rest-items.length, 0)
+    back
+      make expression.array
+        bind items, make list
+        bind span, call-span
+
+  case
+    and
+      is-equal(rest-items.length, 1)
+      flag-at(rest-spreads, 0)
+
+    back get(rest-items, 0)
+
+  flex any-spread, false
+
+  walk rest-spreads
+    take flag
+
+    case flag
+      save any-spread, true
+
+  case any-spread
+    back
+      make expression.array
+        bind items, rest-items
+        bind span, call-span
+        bind spreads, rest-spreads
+
+  back
+    make expression.array
+      bind items, rest-items
+      bind span, call-span
+
+task check-spread-list
+  take st, like infer-state
+  take item-type, like type
+  take element-type, like type
+  take item-span, like span
+
+  flex resolved-item, unfold-held(st, resolve-held(st, item-type))
+
+  sift resolved-item
+    case array
+      take spread-element
+
+      expect st
+        spread-element
+        element-type
+        item-span
+        'rest spread element'
+
+    case variable
+      flex expected-list
+        make type.array
+          bind element, element-type
+
+      expect st, item-type, expected-list, item-span, 'rest spread'
+
+    case unknown
+      flex expected-list
+        make type.array
+          bind element, element-type
+
+      expect
+        bind st
+        bind actual, item-type
+        bind wanted, expected-list
+        bind at, item-span
+        bind what, 'rest spread'
+
+    case dynamic
+      flex expected-dynamic-list
+        make type.array
+          bind element, element-type
+
+      expect
+        bind st
+        bind actual, item-type
+        bind wanted, expected-dynamic-list
+        bind at, item-span
+        bind what, 'rest spread'
+
+    case error
+      flex error-ok, 0
+
+    miss
+      say st
+        make type-mismatch
+        item-span
+        '"rest" spread expects a list, found {show-type(resolved-item)}'
+
+# whether a text is one or more digits and nothing else
+# (`/^\d+$/`)
+task is-digits
+  take given, like text
+  like boolean
+
+  flex size, rune-count(given)
+
+  case is-equal(size, 0)
+    back false
+
+  flex at, 0
+
+  walk case, is-below(at, size)
+    flex one, rune-at(given, at)
+
+    case is-below(index-of('0123456789', one), 0)
+      back false
+
+    save at, add(at, 1)
+
+  back true
+
+# whether a file other than the one being checked docks a module
+# under this name (a `dock load` alias, never a `dock type`,
+# which fill-docks keeps apart), so a reference that reached it
+# through `find` is the host's own value
+task docked-elsewhere
+  take st, like infer-state
+  take name, like text
+  like boolean
+
+  walk st.docks-by-file.keys()
+    take docked-file
+
+    case is-equal(docked-file, st.current-file)
+      turn next
+
+    flex docks, st.docks-by-file.get(docked-file)
+
+    case docks.has(name)
+      back true
+
+  back false
+
+# whether an expression is an explicit host FFI module dock
+# (`bind name, name '...'`) or a member path rooted at one
+# (never shadowed by a local `env` binding)
+task is-dock-root
+  take st, like infer-state
+  take env, like hash text, scheme
+  take node, like expression
+  like boolean
+
+  sift node
+    case variable
+      take name, name variable-name
+
+      case env.has(variable-name)
+        back false
+
+      case st.docks-by-file.has(st.current-file)
+        firm docks, st.docks-by-file.get(st.current-file)
+
+        case docks.has(variable-name)
+          back true
+
+      back docked-elsewhere(st, variable-name)
+
+    case member
+      take target, name member-target
+
+      back
+        is-dock-root
+          bind st
+          bind env
+          bind node, member-target
+
+    miss back false
+
+# whether an expression is a direct call, awaited call, or
+# member read on an explicit host FFI module dock
+# (`statement.dock`), distinct from user `dynamic`/`unknown`
+# values
+task is-dock-value
+  take st, like infer-state
+  take env, like hash text, scheme
+  take node, like expression
+  take given, like type
+  like boolean
+
+  firm resolved, resolve-held(st, given)
+
+  case is-unequal(resolved.kind, 'dynamic')
+    back false
+
+  sift node
+    case await
+      take expr, name awaited
+
+      back
+        is-dock-value
+          bind st
+          bind env
+          bind node, awaited
+          bind given
+
+    case call
+      take callee, name call-callee
+
+      back
+        is-dock-root
+          bind st
+          bind env
+          bind node, call-callee
+
+    case member
+      take target, name member-target
+
+      back
+        is-dock-root
+          bind st
+          bind env
+          bind node, member-target
+
+    miss back false
+
+# whether a path names a native backend's own file:
+# `/native/<a-z or ->/` anywhere in it (the original's pattern)
+task is-native-file
+  take path, like text
+  like boolean
+
+  flex size, rune-count(path)
+  flex from, 0
+
+  walk case, is-below(from, size)
+    flex found
+      index-of
+        bind value, path
+        bind search, '/native/'
+        bind start-index, from
+
+    case is-below(found, 0)
+      back false
+
+    flex at, add(found, 8)
+    flex letters, 0
+    flex ended, false
+
+    walk case, and(is-below(at, size), not(ended))
+      flex one, rune-at(path, at)
+
+      fork
+        case is-equal(one, '/')
+          save ended, true
+        miss
+          fork
+            case is-minimum(index-of('abcdefghijklmnopqrstuvwxyz-', one), 0)
+              save letters, add(letters, 1)
+              save at, add(at, 1)
+            miss
+              save at, size
+
+    case and(ended, is-above(letters, 0))
+      back true
+
+    save from, add(found, 1)
+
+  back false
+
+# a hash's entry, none where the key is absent
+task fields-of
+  take table
+    like hash
+      like text
+      like hash
+        like text
+        like type
+  take key, like text
+  like maybe
+    like hash
+      like text
+      like type
+
+  case table.has(key)
+    flex found, table.get(key)
+    back make some, found
+
+  back make none
+
+# the form generics of a form, none written as no generics
+task generics-of
+  take st, like infer-state
+  take form-name, like text
+  like list text
+
+  case st.form-generics.has(form-name)
+    back st.form-generics.get(form-name)
+
+  back make list
+
+# a form's generics bound to a value's type arguments, position
+# by position, where an argument stands there
+task arguments-by-generic
+  take params, like list text
+  take held, like type
+  like hash
+    like text
+    like type
+
+  flex out, make hash
+
+  sift held
+    case named
+      take name, name held-name
+      take args, name held-args
+
+      # walked, never handed to a call: a `need false` list
+      # handed to one writes an empty list into the type it
+      # reads (tmp/count-defaulting-writes.sh)
+      flex at, 0
+
+      walk held-args
+        take arg
+
+        case is-below(at, params.length)
+          save out.{get(params, at)}, arg
+
+        save at, add(at, 1)
+
+    miss flex nothing, 0
+
+  back out
+
+# where `__` and a run of ASCII digits ending at `end` begin, or
+# -1 where the text does not end so there
+task suffix-start, mark private
+  take name, like text
+  take end, like number
+  like number
+
+  flex at, end
+
+  walk case
+    and
+      is-above(at, 0)
+      is-minimum(index-of('0123456789', rune-at(name, subtract(at, 1))), 0)
+
+    save at, subtract(at, 1)
+
+  case is-equal(at, end)
+    back -1
+
+  case
+    and
+      is-minimum(at, 2)
+      is-equal(substring(name, subtract(at, 2), at), '__')
+
+    back subtract(at, 2)
+
+  back -1
+
+# a name with an overload's arity or type suffix removed: the
+# original's `/__\d+(__\d+)?$/`, the leftmost match, which is
+# the longer one where both runs are there
+task strip-overload-suffix
+  take name, like text
+  like text
+
+  flex one-cut, suffix-start(name, rune-count(name))
+
+  case is-below(one-cut, 0)
+    back name
+
+  flex two-cut, suffix-start(name, one-cut)
+
+  case is-minimum(two-cut, 0)
+    back
+      substring
+        bind value, name
+        bind start-index, 0
+        bind end-index, two-cut
+
+  back
+    substring
+      bind value, name
+      bind start-index, 0
+      bind end-index, one-cut
+
+# a name with a split's two-run suffix removed: the original's
+# `/__\d+__\d+$/`
+task strip-both-suffixes
+  take name, like text
+  like text
+
+  flex one-cut, suffix-start(name, rune-count(name))
+
+  case is-below(one-cut, 0)
+    back name
+
+  flex two-cut, suffix-start(name, one-cut)
+
+  case is-minimum(two-cut, 0)
+    back
+      substring
+        bind value, name
+        bind start-index, 0
+        bind end-index, two-cut
+
+  back name
+
+# ---- a construction ----
+# whether an enum declares a variant
+task enum-holds
+  take st, like infer-state
+  take enum-name, like text
+  take variant, like text
+  like boolean
+
+  case st.enums.has(enum-name)
+    back contains(st.enums.get(enum-name), variant)
+
+  back false
+
+# whether the binding a name has here is the module-level one:
+# the original compared the two scheme objects, and each made
+# scheme carries its own binding number, which `copy-env` keeps
+# (decision 052)
+task is-module-binding
+  take st, like infer-state
+  take env, like hash text, scheme
+  take name, like text
+  like boolean
+
+  case not(st.module-env.has(name))
+    back false
+
+  back is-equal(env.get(name).binding, st.module-env.get(name).binding)
+
+# whether `form-name` is an unconstructible empty `mark hold`
+# proposition (0 fields, 0 variants, no alias/extend/chain, and
+# `mark hold` set — matching `elaborating/data.fate`
+# `encode-empty-hold`). Constructible 0-field unit records
+# without `mark hold` are inhabited and never satisfy empty-type
+# elimination.
+task is-uninhabited-empty-form
+  take st, like infer-state
+  take form-name, like text
+  like boolean
+
+  flex found-uninhabited, false
+
+  walk st.program
+    take top
+
+    sift top
+      case record-type
+        take name
+        take fields
+        take variants
+        take alias
+        take extend
+        take chain
+
+        case is-equal(name, form-name)
+          flex has-alias, false
+
+          sift alias
+            case some
+              take ignored-alias
+              save has-alias, true
+            case none
+              flex no-alias, 0
+
+          flex has-extend, false
+
+          sift extend
+            case some
+              take ignored-extend
+              save has-extend, true
+            case none
+              flex no-extend, 0
+
+          save found-uninhabited
+            and
+              is-equal(top.hold, true)
+              is-equal(fields.length, 0)
+              is-equal(variants.length, 0)
+              is-equal(chain.length, 0)
+              not(has-alias)
+              not(has-extend)
+
+      miss turn next
+
+  back found-uninhabited
+
+# a form's method of a bare name, mangled, `''` where the form
+# has none
+task method-of
+  take st, like infer-state
+  take owner, like text
+  take name, like text
+  like text
+
+  case st.method-table.has(owner)
+    flex by-name, st.method-table.get(owner)
+
+    case by-name.has(name)
+      back by-name.get(name)
+
+  # Fall back to ancestor forms along a `mold` inheritance
+  # chain, closest parent first.
+  case st.sub.form-ancestors.has(owner)
+    flex ancestors, st.sub.form-ancestors.get(owner)
+    flex ancestor-index, subtract(ancestors.length, 1)
+
+    walk case, is-minimum(ancestor-index, 0)
+      flex ancestor-name, get(ancestors, ancestor-index)
+
+      case st.method-table.has(ancestor-name)
+        flex ancestor-methods, st.method-table.get(ancestor-name)
+
+        case ancestor-methods.has(name)
+          back ancestor-methods.get(name)
+
+      save ancestor-index, subtract(ancestor-index, 1)
+
+  back ''
+
+# canonical receiver owner name for a resolved type (unfolding
+# transparent aliases): shared across member calls, labelled
+# calls, pre-dispatch, and bare receiver dispatch
+task receiver-owner-of
+  take st, like infer-state
+  take given, like type
+  like text
+
+  flex resolved, unfold-held(st, resolve-held(st, given))
+
+  sift resolved
+    case map
+      back 'hash'
+    case array
+      back 'list'
+    case string
+      back 'text'
+    case bytes
+      back 'bytes'
+    case number
+      back 'number'
+    case float
+      back 'float'
+    case boolean
+      back 'boolean'
+    case named
+      take name, name form-name
+      back form-name
+    miss back ''
+
+# an exception form's identity (check/scope `form-identity`),
+# `''` for a name no declared form has (`failure` where nothing
+# declares it): an arm with one matches a raise of that form
+# alone (rulings 1950 and 1956, item 1942)
+task caught-identity-of
+  take st, like infer-state
+  take label, like text
+  like text
+
+  case st.exception-identity.has(label)
+    back st.exception-identity.get(label)
+
+  back ''
+
+# A `save` or `host`. The annotation is a milled type and is
+# seeded like any other before it is compared, before the
+# initializer is inferred, so a list literal declared a list of
+# a width is built at it. An annotation types the binding (its
+# initializer checked against it, an ambient one's unit
+# placeholder not); a bare `save x` is declared now and typed
+# ---- Phase 2D: kernel-explicit coercions (`mask cast`, `mask call`) ----
+task coerce-type-name
+  take t, like type
+  like text
+
+  sift t
+    case named
+      take name
+      back name
+    case number
+      back 'number'
+    case string
+      back 'text'
+    case boolean
+      back 'boolean'
+    miss back ''
+
+# if an explicit `mask cast` instance maps `actual` to
+# `expected`, wrap `expr-node` in `<from>_cast(expr-node)`
+task try-coerce-cast
+  take st, like infer-state
+  take expr-node, like expression
+  take actual-type, like type
+  take expected-type, like type
+  take where, like span
+  like maybe expression
+
+  flex actual, unfold-held(st, resolve-held(st, actual-type))
+  flex expected, unfold-held(st, resolve-held(st, expected-type))
+  flex from-name, coerce-type-name(actual)
+  flex to-name, coerce-type-name(expected)
+
+  case
+    or
+      is-absent(from-name)
+      is-absent(to-name)
+      is-equal(from-name, to-name)
+
+    back make none
+
+  case not(st.instances.has('cast:{from-name}'))
+    back make none
+  case not(st.method-table.has(from-name))
+    back make none
+
+  flex from-methods, st.method-table.get(from-name)
+
+  case not(from-methods.has('cast'))
+    back make none
+
+  flex mangled, from-methods.get('cast')
+
+  case not(st.functions.has(mangled))
+    back make none
+
+  flex sig, instantiate(st.functions.get(mangled), st.sub)
+
+  case is-unequal(sig.params.length, 1)
+    back make none
+
+  flex sig-res, unfold-held(st, resolve-held(st, sig.result))
+
+  case is-unequal(coerce-type-name(sig-res), to-name)
+    back make none
+
+  flex saved-bindings, make hash
+
+  walk st.sub.bindings.keys()
+    take binding-key
+
+    save saved-bindings.{binding-key}, st.sub.bindings.get(binding-key)
+
+  flex saved-origin, make hash
+
+  walk st.sub.origin.keys()
+    take origin-key
+
+    save saved-origin.{origin-key}, st.sub.origin.get(origin-key)
+
+  flex param-unified, unify-at(st, actual, get(sig.params, 0), where)
+  flex result-unified, false
+
+  case param-unified
+    save result-unified
+      unify-at
+        bind st
+        bind a, expected
+        bind b, sig-res
+        bind at, where
+
+  case not(and(param-unified, result-unified))
+    save st.sub.bindings, saved-bindings
+    save st.sub.origin, saved-origin
+
+    back make none
+
+  flex cast-callee
+    make expression.variable
+      bind name, mangled
+      bind span, where
+
+  flex cast-args, make list
+  cast-args.push(expr-node)
+
+  flex cast-call
+    make expression.call
+      bind callee, cast-callee
+      bind args, cast-args
+      bind span, where
+      bind type, make some, expected
+
+  back make some, cast-call
+
+# If `actual-type` is a concrete `mold` subtype of
+# `expected-type` (a plain non-shared, non-exception,
+# non-generic ancestor record form), synthesize a private
+# projection helper once and wrap `expr-node` in a call to it so
+# TypeScript, Rust, Swift, and Kotlin all emit well-typed
+# upcasts while evaluating `expr-node` exactly once.
+task try-coerce-mold-upcast
+  take st, like infer-state
+  take expr-node, like expression
+  take actual-type, like type
+  take expected-type, like type
+  take where, like span
+  like maybe expression
+
+  flex actual, unfold-held(st, resolve-held(st, actual-type))
+  flex expected, unfold-held(st, resolve-held(st, expected-type))
+  flex from-name, ''
+  flex from-arity, 0
+  flex from-args, make list
+  flex to-name, ''
+  flex to-arity, 0
+  flex to-args, make list
+
+  sift actual
+    case named
+      take name, name actual-form-name
+      take args, name actual-form-args
+
+      save from-name, actual-form-name
+      save from-arity, actual-form-args.length
+      save from-args, actual-form-args
+
+    miss back make none
+
+  sift expected
+    case named
+      take name, name expected-form-name
+      take args, name expected-form-args
+
+      save to-name, expected-form-name
+      save to-arity, expected-form-args.length
+      save to-args, expected-form-args
+
+    miss back make none
+
+  case
+    or
+      is-absent(from-name)
+      is-absent(to-name)
+      is-equal(from-name, to-name)
+
+    back make none
+
+  firm condition-value-1
+    is-form-subtype
+      bind sub, st.sub
+      bind child-name, from-name
+      bind parent-name, to-name
+
+  case not(condition-value-1)
+    back make none
+
+  case
+    or
+      st.exception-props.has(from-name)
+      is-equal(to-name, 'exception')
+
+    back make none
+
+  case
+    or
+      st.enums.has(to-name)
+      not(st.form-field-order.has(to-name))
+      not(st.records.has(to-name))
+
+    back make none
+
+  case not(st.records.has(from-name))
+    back make none
+
+  firm child-generic-names, generics-of(st, from-name)
+  firm parent-generic-names, generics-of(st, to-name)
+
+  fork
+    case is-above(to-arity, 0)
+      case
+        or
+          is-unequal(from-arity, to-arity)
+          is-unequal(child-generic-names.length, from-arity)
+          is-unequal(parent-generic-names.length, to-arity)
+
+        back make none
+
+      firm is-shared-pair
+        or
+          st.sub.shared-forms.has(from-name)
+          st.sub.shared-forms.has(to-name)
+
+      firm arg-snap, snapshot-substitution(st.sub)
+      flex arg-index, 0
+      flex args-ok, true
+
+      walk case, and(is-below(arg-index, to-arity), args-ok)
+        firm from-arg, get(from-args, arg-index)
+        firm to-arg, get(to-args, arg-index)
+
+        fork
+          case is-shared-pair
+            firm condition-value-2
+              unify-types-invariant
+                bind sub, st.sub
+                bind a, from-arg
+                bind b, to-arg
+
+            case not(condition-value-2)
+              save args-ok, false
+          miss
+            firm condition-value-3
+              unify-types-deep
+                bind sub, st.sub
+                bind a, from-arg
+                bind b, to-arg
+
+            case not(condition-value-3)
+              save args-ok, false
+
+        save arg-index, add(arg-index, 1)
+
+      case not(args-ok)
+        rollback-substitution(st.sub, arg-snap)
+        back make none
+
+      commit-substitution(st.sub, arg-snap)
+    miss
+      case is-above(from-arity, 0)
+        case is-unequal(child-generic-names.length, from-arity)
+          back make none
+
+  flex parent-field-names, st.form-field-order.get(to-name)
+  flex parent-fields, st.records.get(to-name)
+  flex child-fields, st.records.get(from-name)
+
+  walk parent-field-names
+    take field-name
+
+    case not(child-fields.has(field-name))
+      back make none
+
+  flex helper-name, 'mold-upcast-{from-name}-to-{to-name}'
+
+  case not(st.mold-upcasts.has(helper-name))
+    flex helper-span
+      make span
+        bind start, where.start
+        bind end, where.end
+        bind file, make some, st.current-file
+
+    flex helper-generic-list, like list text
+      make list
+
+    fork
+      case is-above(to-arity, 0)
+        save helper-generic-list, parent-generic-names
+      miss
+        case is-above(from-arity, 0)
+          save helper-generic-list, child-generic-names
+
+    flex helper-generics, like list generic-param
+      make list
+
+    flex helper-generic-type-args, like list, like type
+      make list
+
+    walk helper-generic-list
+      take generic-name
+
+      helper-generics.push
+        make generic-param
+          bind name, generic-name
+
+      helper-generic-type-args.push
+        make type.named
+          bind name, generic-name
+          bind args, make list
+
+    flex helper-param-type, actual
+
+    case is-above(from-arity, 0)
+      save helper-param-type
+        make type.named
+          bind name, from-name
+          bind args, helper-generic-type-args
+
+    flex helper-result-type, expected
+
+    case is-above(to-arity, 0)
+      save helper-result-type
+        make type.named
+          bind name, to-name
+          bind args, helper-generic-type-args
+
+    flex projected-fields, make list
+
+    walk parent-field-names
+      take field-name
+
+      flex field-type, parent-fields.get(field-name)
+      flex field-nick, ''
+
+      case st.field-nick.has(from-name)
+        flex child-nicks, st.field-nick.get(from-name)
+
+        case child-nicks.has(field-name)
+          save field-nick, child-nicks.get(field-name)
+
+      flex value-ref
+        make expression.variable
+          bind name, 'value'
+          bind span, helper-span
+          bind type, make some, helper-param-type
+
+      flex member-read
+        make expression.member
+          bind target, value-ref
+          bind name, field-name
+          bind nick, field-nick
+          bind span, helper-span
+          bind type, make some, field-type
+
+      flex bound-field
+        make field-value
+          bind name, field-name
+          bind value, member-read
+
+      projected-fields.push(bound-field)
+
+    flex projected-record
+      make expression.record
+        bind name, to-name
+        bind fields, projected-fields
+        bind span, helper-span
+        bind type, make some, helper-result-type
+
+    flex helper-return
+      make statement.return
+        bind value, make some, projected-record
+        bind span, helper-span
+
+    flex helper-body, make list
+    helper-body.push(helper-return)
+
+    flex helper-param
+      make function-param
+        bind name, 'value'
+        bind type, make some, helper-param-type
+        bind span, make some, helper-span
+
+    flex helper-params, make list
+    helper-params.push(helper-param)
+
+    flex helper-fn
+      make statement.function
+        bind name, helper-name
+        bind params, helper-params
+        bind body, helper-body
+        bind result, make some, helper-result-type
+        bind generics, helper-generics
+        bind private, true
+        bind span, helper-span
+
+    save st.mold-upcasts.{helper-name}, helper-fn
+
+    st.mold-upcast-order.push(helper-name)
+
+    flex sig-generics, like list number
+      make list
+
+    flex sig-generic-names, make hash
+
+    flex sig-generic-vars, like list, like type
+      make list
+
+    walk helper-generic-list
+      take generic-name
+
+      firm fresh-var, fresh-variable(st)
+
+      sift fresh-var
+        case variable
+          take id, name var-id
+
+          sig-generics.push(var-id)
+
+          save sig-generic-names.{var-id}, generic-name
+
+        miss flex nothing, 0
+
+      sig-generic-vars.push(fresh-var)
+
+    flex sig-param-type, actual
+
+    case is-above(from-arity, 0)
+      save sig-param-type
+        make type.named
+          bind name, from-name
+          bind args, sig-generic-vars
+
+    flex sig-result-type, expected
+
+    case is-above(to-arity, 0)
+      save sig-result-type
+        make type.named
+          bind name, to-name
+          bind args, sig-generic-vars
+
+    flex sig-params, make list
+    sig-params.push(sig-param-type)
+
+    flex sig-names, make list
+    sig-names.push('value')
+
+    flex sig-fallbacks, make list
+    sig-fallbacks.push(make none)
+
+    flex sig-positional, make list
+    sig-positional.push(false)
+
+    flex sig-optional, make list
+    sig-optional.push(false)
+
+    flex helper-signature
+      make task-signature
+        bind generics, sig-generics
+        bind generic-names, sig-generic-names
+        bind bounds, make list
+        bind params, sig-params
+        bind result, sig-result-type
+        bind min-args, 1
+        bind names, sig-names
+        bind fallbacks, sig-fallbacks
+        bind positional, sig-positional
+        bind optional, sig-optional
+        bind holes, make list
+
+    save st.functions.{helper-name}, helper-signature
+
+  flex upcast-callee
+    make expression.variable
+      bind name, helper-name
+      bind span, where
+
+  flex upcast-args, make list
+  upcast-args.push(expr-node)
+
+  flex upcast-call
+    make expression.call
+      bind callee, upcast-callee
+      bind args, upcast-args
+      bind span, where
+      bind type, make some, expected
+
+  back make some, upcast-call
+
+# canonical dotted/slashed key for a local variable or pure
+# field path (`x`, `order/customer`)
+task narrow-path-key
+  take node, like expression
+  like text
+  # roam-reason: walks nested member-access expression chains
+  # recursively
+  mark roam
+
+  sift node
+    case variable
+      take name, name variable-name
+      back variable-name
+
+    case member
+      take target, name member-target
+      take name, name member-name
+      take index, name member-index
+
+      sift member-index
+        case none
+          flex parent-key, narrow-path-key(member-target)
+
+          case is-present(parent-key)
+            back '{parent-key}/{member-name}'
+
+          back ''
+
+        case some
+          back ''
+
+    miss back ''
+
+# leading local variable name of a narrowing path (`order` for
+# `order/customer`)
+task path-root-name
+  take path, like text
+  like text
+
+  flex slash-index, index-of(path, '/')
+
+  case is-above(slash-index, 0)
+    back
+      substring
+        bind value, path
+        bind start-index, 0
+        bind end-index, slash-index
+
+  back path
+
+# remove a narrowed path and any deeper nested paths under it
+# (e.g. assigning `order` drops `order/customer`)
+task invalidate-narrowing-prefix
+  take st, like infer-state
+  take target-path, like text
+
+  case is-absent(target-path)
+    back
+
+  firm prefix, '{target-path}/'
+  flex keys, make list
+
+  walk st.narrowing.keys()
+    take key
+
+    keys.push(key)
+
+  walk keys
+    take key
+
+    case
+      or
+        is-equal(key, target-path)
+        starts-with(key, prefix)
+
+      st.narrowing.remove(key)
+
+  flex type-keys, make list
+
+  walk st.type-narrowing.keys()
+    take key
+
+    type-keys.push(key)
+
+  walk type-keys
+    take key
+
+    case
+      or
+        is-equal(key, target-path)
+        starts-with(key, prefix)
+
+      st.type-narrowing.remove(key)
+
+# what a local holds, its scheme freshened and its variables
+# followed, none for a name no local has
+task held-local
+  take st, like infer-state
+  take env, like hash text, scheme
+  take name, like text
+  like maybe, like type
+
+  case env.has(name)
+    flex fresh-held, instantiate-held(st, env.get(name))
+    flex held, resolve-held(st, fresh-held)
+
+    back make some, held
+
+  back make none
+
+# pure lookup of the resolved type of a local or field path
+# (`x`, `order/customer`), respecting any active variant
+# narrowings along the prefix
+task held-path-type
+  take st, like infer-state
+  take env, like hash text, scheme
+  take node, like expression
+  like maybe, like type
+  # roam-reason: walks nested member-access chains resolving
+  # each field type
+  mark roam
+
+  sift node
+    case variable
+      take name, name variable-name
+
+      back
+        held-local
+          bind st
+          bind env
+          bind name, variable-name
+
+    case member
+      take target, name member-target
+      take name, name member-name
+      take index, name member-index
+
+      sift member-index
+        case some
+          back make none
+
+        case none
+          firm member-key, narrow-path-key(node)
+
+          case
+            and
+              is-present(member-key)
+              st.type-narrowing.has(member-key)
+
+            back make some, st.type-narrowing.get(member-key)
+
+          flex target-option
+            held-path-type
+              bind st
+              bind env
+              bind node, member-target
+
+          sift target-option
+            case none
+              back make none
+
+            case some
+              take target-raw
+
+              flex target-type, unfold-held(st, resolve-held(st, target-raw))
+              flex target-path, narrow-path-key(member-target)
+
+              case
+                and
+                  is-present(target-path)
+                  st.narrowing.has(target-path)
+
+                flex variant, st.narrowing.get(target-path)
+                flex owner-name, ''
+
+                sift target-type
+                  case named
+                    take name, name target-form
+
+                    case st.case-fields.has('{target-form}/{variant}')
+                      save owner-name, target-form
+
+                  miss save owner-name, owner-name
+
+                flex variant-table, fields-of(st.variant-fields, variant)
+
+                case is-present(owner-name)
+                  save variant-table
+                    fields-of(st.case-fields, '{owner-name}/{variant}')
+
+                sift variant-table
+                  case some
+                    take fields-map
+
+                    case fields-map.has(member-name)
+                      flex form-owner, owner-name
+
+                      case is-absent(form-owner)
+                        case st.variant-enum.has(variant)
+                          save form-owner, st.variant-enum.get(variant)
+
+                      flex generic-arguments
+                        arguments-by-generic(generics-of(st, form-owner), target-type)
+
+                      flex field-type
+                        resolve-held st
+                          seed-given-type(st, fields-map.get(member-name), generic-arguments)
+
+                      back make some, field-type
+
+                  case none
+                    save owner-name, owner-name
+
+              sift target-type
+                case named
+                  take name, name form-name
+
+                  case st.records.has(form-name)
+                    flex own-fields, st.records.get(form-name)
+
+                    case own-fields.has(member-name)
+                      flex generic-arguments
+                        arguments-by-generic(generics-of(st, form-name), target-type)
+
+                      flex field-type
+                        resolve-held st
+                          seed-given-type(st, own-fields.get(member-name), generic-arguments)
+
+                      back make some, field-type
+
+                  back make none
+
+                miss back make none
+
+    miss back make none
+
+# whether a body contains an assignment targeting a member path
+# equal to or prefixing `path`
+task assigns-path
+  take body, like list statement
+  take path, like text
+  like boolean
+  # roam-reason: walks nested statement blocks searching for
+  # path assignments
+  mark roam
+
+  walk body
+    take one
+
+    sift one
+      case assign
+        take target, name assigned-target
+
+        flex assigned-key, narrow-path-key(assigned-target)
+
+        case
+          and
+            is-present(assigned-key)
+            or
+              is-equal(assigned-key, path)
+              starts-with(path, '{assigned-key}/')
+
+          back true
+
+      case if
+        take branches
+        take otherwise
+
+        walk branches
+          take branch
+
+          case assigns-path(branch.body, path)
+            back true
+
+        sift otherwise
+          case some
+            take rest
+
+            case assigns-path(rest, path)
+              back true
+
+          case none
+            turn next
+
+      case while
+        take cond, name loop-cond
+        take body, name loop-body
+
+        case assigns-path(loop-body, path)
+          back true
+
+      case for-each
+        take item, name each-item
+        take index, name each-index
+        take iterable, name each-iterable
+        take body, name each-body
+
+        case assigns-path(each-body, path)
+          back true
+
+      case match
+        take subject, name match-subject
+        take cases, name match-cases
+        take otherwise, name match-otherwise
+
+        walk match-cases
+          take arm
+
+          case assigns-path(arm.body, path)
+            back true
+
+        sift match-otherwise
+          case some
+            take rest
+
+            case assigns-path(rest, path)
+              back true
+
+          case none
+            turn next
+
+      case guard
+        take body, name guarded-body
+        take catches, name guarded-catches
+        take finally, name guarded-finally
+
+        case assigns-path(guarded-body, path)
+          back true
+
+        walk guarded-catches
+          take handler
+
+          case assigns-path(handler.body, path)
+            back true
+
+        sift guarded-finally
+          case some
+            take finally-body
+
+            case assigns-path(finally-body, path)
+              back true
+
+          case none
+            turn next
+
+      miss turn next
+
+  back false
+
+# drop every active narrowing whose variable or path root is
+# reassigned anywhere in `body` (for loops, where a write
+# invalidates later iterations)
+task invalidate-assigned-narrowings
+  take st, like infer-state
+  take body, like list statement
+
+  flex keys, make list
+
+  walk st.narrowing.keys()
+    take key
+
+    keys.push(key)
+
+  walk keys
+    take key
+
+    firm root-name, path-root-name(key)
+
+    case
+      or
+        assigns-name(body, root-name)
+        assigns-path(body, key)
+
+      st.narrowing.remove(key)
+
+  flex type-keys, make list
+
+  walk st.type-narrowing.keys()
+    take key
+
+    type-keys.push(key)
+
+  walk type-keys
+    take key
+
+    firm root-name, path-root-name(key)
+
+    case
+      or
+        assigns-name(body, root-name)
+        assigns-path(body, key)
+
+      st.type-narrowing.remove(key)
+
+# unwrap `not(expr)` whether lowered as `unary/not` or a call to
+# `not`
+task unwrap-negation
+  take condition, like expression
+  like maybe expression
+
+  sift condition
+    case unary
+      take op, name unary-operator
+      take operand, name unary-operand
+
+      sift unary-operator
+        case not
+          back make some, unary-operand
+        miss back make none
+
+    case call
+      take callee, name call-callee
+      take args, name call-arguments
+
+      case is-equal(call-arguments.length, 1)
+        sift call-callee
+          case variable
+            take name, name callee-identifier
+
+            case is-equal(callee-identifier, 'not')
+              flex inner-argument, get(call-arguments, 0)
+              back make some, inner-argument
+
+          miss back make none
+
+      back make none
+
+    miss back make none
+
+# whether a statement list unconditionally exits control flow
+# (`back`, `halt`, `turn next`, or an exhaustive `if`/`sift`
+# where every arm exits)
+task body-always-exits
+  take body, like list statement
+  like boolean
+  # roam-reason: walks nested control-flow branches checking
+  # unconditional exit
+  mark roam
+
+  walk body
+    take one
+
+    sift one
+      case return
+        back true
+      case throw
+        back true
+      case break
+        back true
+      case continue
+        back true
+
+      case if
+        take branches, name if-branches
+        take otherwise, name if-otherwise
+
+        sift if-otherwise
+          case some
+            take otherwise-body
+
+            flex all-exit, body-always-exits(otherwise-body)
+
+            walk if-branches
+              take branch
+
+              case not(body-always-exits(branch.body))
+                save all-exit, false
+
+            case all-exit
+              back true
+
+          case none
+            turn next
+
+      case match
+        take subject, name match-subject
+        take cases, name match-cases
+        take otherwise, name match-otherwise
+
+        flex has-fallback, false
+        flex all-exit, is-above(match-cases.length, 0)
+
+        walk match-cases
+          take arm
+
+          case not(body-always-exits(arm.body))
+            save all-exit, false
+
+        sift match-otherwise
+          case some
+            take otherwise-body
+
+            save has-fallback, true
+
+            case not(body-always-exits(otherwise-body))
+              save all-exit, false
+
+          case none
+            save has-fallback, false
+
+        case and(all-exit, has-fallback)
+          back true
+
+      miss turn next
+
+  back false

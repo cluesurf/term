@@ -1,0 +1,2984 @@
+# Rust block, binding, assignment, append, expression-statement,
+# return, and exception-throw emission.
+
+load @fate/base/list
+  find list
+  find get
+
+load @fate/base/maybe
+  find maybe
+
+load @fate/base/text
+  find starts-with
+  find index-of
+  find split
+
+load @fate/base/text/unicode
+  find to-runes
+
+load @fate/compiler/parser/diagnostic
+  find span
+
+load @fate/compiler/compile/node
+  find type
+  find expression
+  find statement
+  find expression-type
+  find map-entry
+  find number-type
+  find unknown-type
+
+load @fate/compiler/compile/frames
+  find raise-frames
+
+load ./names
+  find snake
+  find vname
+  find pascal
+  find cursor-name
+  find bare
+  find as-usize
+  find rust-string
+  find rust-char
+  find json-text
+  find rust-prop-reader-expr
+  find collect-vars
+
+load ./tables
+  find empty-annotation
+
+load ./forms
+  find is-erased-maybe-type
+
+load @fate/compiler/compile/backend/shapes
+  find collection-call
+  find string-call
+  find is-text
+  find text-valued
+  find swap-at
+  find type-raises
+  find swap
+
+load @fate/compiler/compile/backend/names
+  find text-append-of
+  find map-update-of
+  find fill-call-of
+  find empty-text
+  find writes-to
+  find declared-later
+  find text-append
+
+load @fate/compiler/base/collection-helpers
+  find has-text
+  find has-number
+  find join-texts
+
+load @fate/compiler/compile/node/query
+  find variable-name-of
+
+load ./emit-support
+  find rust-step-arith-ops
+  find rust-plain-arith-ops
+  find rust-facts
+  find rust-state
+  find pad
+  find copy-flags
+  find kind-of
+  find is-unit-type
+  find is-unknown-type
+  find has-unresolved-type-vars
+  find kind-of-node
+  find named-of
+  find args-of
+  find element-of
+  find element-kind
+  find copy-type
+  find is-variable
+  find is-form
+  find form-of
+  find word-code
+  find is-digit-text
+  find static-text
+  find quoted-text
+  find mut-of
+  find module-const-name
+  find payload-of
+  find arm-case-fields
+  find is-shared
+  find spell
+  find spell-type
+  find spell-element
+  find number-text
+  find shim-call
+  find is-native-call
+  find names-of-expression
+  find resolved-type
+  find type-or
+  find push-statement-parts
+  find plain-member-root
+  find arm-target
+  find emit-dispatch
+  find dispatch-emit-expr
+  find dispatch-emit-statement
+
+load ./emit-places
+  find note-clone
+  find is-lower-letter
+  find owned
+  find plain-list
+  find box-unknown
+  find held-kind-of-node
+  find box-pushed
+  find is-readonly-text-list-read
+  find view
+  find plain-path-key
+  find invalidate-narrowed-type-prefix
+  find member-path
+  find cell-assign-target
+  find bytes-of
+  find str-of
+  find wrap-list
+  find needs-target-temp
+  find is-caught-prop-expr
+
+# whether a local immutable string initializer produces a
+# `&'static str` directly with zero heap allocation
+task is-static-str-init, mark private
+  take init, like expression
+  take st, like rust-state
+  take facts, like rust-facts
+  like boolean
+
+  sift init
+    case string
+      back true
+
+    case variable
+      take name, name variable-name
+
+      case st.static-str-locals.has(variable-name)
+        back not(st.cell-vars.has(variable-name))
+
+      back
+        and
+          facts.text-consts.has(variable-name)
+          not(st.local-names.has(variable-name))
+
+    miss
+      back
+        is-readonly-text-list-read
+          bind target, init
+          bind st
+          bind facts
+
+# `(^|[^\w.])<name>\.borrow\(\)`: the value borrows the name it
+# is assigned to
+task borrows-name, mark private
+  take value, like text
+  take name, like text
+  like boolean
+
+  flex needle, '{name}.borrow()'
+  firm codes, to-runes(value)
+  flex from, 0
+
+  walk case, is-maximum(from, codes.length)
+    flex at
+      index-of
+        bind value
+        bind search, needle
+        bind start-index, from
+
+    case is-below(at, 0)
+      back false
+    case is-equal(at, 0)
+      back true
+
+    flex before, get(codes, subtract(at, 1))
+
+    case
+      and
+        not(word-code(before))
+        is-unequal(before, 46)
+
+      back true
+
+    save from, add(at, 1)
+
+  back false
+
+# `^(panic|unreachable|unimplemented|todo)!\(`: a value that
+# diverges
+task diverges-text, mark private
+  take text, like text
+  like boolean
+
+  walk split('panic unreachable unimplemented todo', ' ')
+    take word
+
+    case starts-with(text, '{word}!(')
+      back true
+
+  back false
+
+task slice-statements, mark private
+  take body, like list statement
+  take from, like number
+  like list statement
+
+  flex out, make list
+
+  walk body
+    take one
+    take at
+
+    case is-minimum(at, from)
+      out.push(one)
+
+  back out
+
+task map-value-kind, mark private
+  take given, like maybe, like type
+  like text
+
+  sift given
+    case some
+      take known
+
+      sift known
+        case map
+          take key, name map-key
+          take value, name map-value
+
+          flex inner, make some, map-value
+          back kind-of(inner)
+
+        miss back ''
+
+    case none
+      back ''
+
+# an integer literal made for a list slot written by its literal
+# index (`save xs/0, ...`): `Number(name)`
+task slot-literal, mark private
+  take name, like text
+  take span, like span
+  like expression
+
+  flex of, number-type()
+  flex typed, make some, of
+
+  back
+    make expression.integer
+      bind value, 0
+      bind digits, number-text(name)
+      bind span
+      bind type, typed
+
+task slot-or-literal, mark private
+  take index, like maybe expression
+  take name, like text
+  take span, like span
+  like expression
+
+  sift index
+    case some
+      take known
+      back known
+    case none
+      back slot-literal(name, span)
+
+# an owned list made empty and pushed straight onto: the item
+# the statement pushes, when it pushes onto `name`
+task pushed-onto, mark private
+  take one, like statement
+  take name, like text
+  like maybe expression
+
+  sift one
+    case expression
+      take expr, name expression-expr
+
+      sift expression-expr
+        case call
+          take callee, name call-callee
+          take args, name call-args
+
+          sift call-callee
+            case variable
+              take name, name variable-name
+
+              case
+                and
+                  is-equal(variable-name, 'list_push')
+                  is-above(call-args.length, 0)
+                  is-equal(variable-name-of(get(call-args, 0)), name)
+
+                case is-above(call-args.length, 1)
+                  flex item, get(call-args, 1)
+                  back make some, item
+
+              back make none
+
+            case member
+              take target, name member-target
+              take name, name member-name
+
+              sift collection-call(call-callee)
+                case some
+                  take op
+
+                  case
+                    and
+                      is-equal(op.kind, 'array')
+                      is-equal(op.op, 'push')
+                      is-equal(variable-name-of(op.target), name)
+
+                    case is-above(call-args.length, 0)
+                      flex item, get(call-args, 0)
+                      back make some, item
+
+                  back make none
+
+                case none
+                  back make none
+
+            miss back make none
+
+        miss back make none
+
+    miss back make none
+
+# true only for an empty list initializer (`make list` / `[]`
+# with zero items and no spreads), never a non-empty literal
+# list
+task is-empty-list-init, mark private
+  take initializer, like expression
+  like boolean
+
+  sift initializer
+    case array
+      take items
+      take spreads
+
+      case is-unequal(items.length, 0)
+        back false
+
+      walk spreads
+        take flag
+
+        case flag
+          back false
+
+      back true
+
+    case record
+      take name
+      take fields
+      take positional
+
+      back
+        and
+          is-equal(name, 'list')
+          is-equal(fields.length, 0)
+          is-equal(positional.length, 0)
+
+    miss back false
+
+# extract target and pushed item from a discard-result push
+# statement (`list_push(xs, item)` or `xs.push(item)`)
+task push-statement-of, mark private
+  take node, like statement
+  like maybe push-statement-parts
+
+  sift node
+    case expression
+      take expr, name expression-expr
+
+      sift expression-expr
+        case call
+          take callee, name call-callee
+          take args, name call-args
+
+          sift call-callee
+            case variable
+              take name, name variable-name
+
+              case
+                and
+                  is-equal(variable-name, 'list_push')
+                  is-equal(call-args.length, 2)
+
+                firm found
+                  make push-statement-parts
+                    bind target, get(call-args, 0)
+                    bind item, get(call-args, 1)
+
+                back make some, found
+
+              back make none
+
+            case member
+              sift collection-call(call-callee)
+                case some
+                  take op
+
+                  case
+                    and
+                      is-equal(op.kind, 'array')
+                      is-equal(op.op, 'push')
+                      is-equal(call-args.length, 1)
+
+                    firm found
+                      make push-statement-parts
+                        bind target, op.target
+                        bind item, get(call-args, 0)
+
+                    back make some, found
+
+                  back make none
+
+                case none
+                  back make none
+
+            miss back make none
+
+        miss back make none
+
+    miss back make none
+
+# return the raw text of a plain string literal expression, or
+# none for any template, call, variable, or non-string
+# expression
+task plain-string-literal-of, mark private
+  take node, like expression
+  like maybe text
+
+  sift node
+    case string
+      take value, name string-value
+      back make some, string-value
+    miss back make none
+
+# whether a local list variable is held directly as `Vec<T>` or
+# `&mut Vec<T>` rather than `Rc<RefCell<Vec<T>>>`
+task is-direct-vec-var, mark private
+  take name, like text
+  take st, like rust-state
+  like boolean
+
+  case or(is-absent(name), st.cell-vars.has(name))
+    back false
+  case st.owned-names.has(name)
+    back true
+
+  back
+    and
+      st.lent-names.has(name)
+      is-equal(st.lent-names.get(name), 'write')
+
+# whether evaluating `item` cannot borrow `list-name` or trigger
+# a re-entrant RefCell borrow panic
+task is-simple-non-borrowing-push-item, mark private
+  take item, like expression
+  take list-name, like text
+  take st, like rust-state
+  take facts, like rust-facts
+  like boolean
+
+  sift item
+    case string
+      back true
+    case integer
+      back true
+    case float
+      back true
+    case boolean
+      back true
+    case unit
+      back true
+
+    case variable
+      take name, name variable-name
+
+      back
+        and
+          is-unequal(variable-name, list-name)
+          not(st.cell-vars.has(variable-name))
+          not(facts.module-slots.has(variable-name))
+
+    miss back false
+
+task emit-block-with
+  take dispatch, like emit-dispatch
+  take body, like list statement
+  take depth, like number
+  take st, like rust-state
+  take facts, like rust-facts
+  like text
+
+  # a local the block saves under a borrowed name is the block's
+  # own (`let` below drops the name from the set), so the set is
+  # the outer one again once the block ends, as the local's
+  # scope does
+  flex outer-borrowed, st.borrowed-names
+  flex outer-static-strs, st.static-str-locals
+  flex lines, make list
+  flex at, 0
+
+  walk case, is-below(at, body.length)
+    flex start, get(body, at)
+
+    # an owned list made empty and pushed straight onto is the
+    # `vec![..]` of those items (clippy: vec_init_then_push),
+    # `mut` only when something after still writes it
+    flex made-vec, false
+
+    sift start
+      case let
+        take name, name let-name
+        take init, name let-init
+        take mutable, name let-mutable
+        take span, name let-span
+        take type, name let-type
+
+        case
+          and
+            st.owned-names.has(let-name)
+            is-empty-list-init(let-init)
+            is-equal(kind-of(let-type), 'array')
+
+          flex items, make list
+          flex next, add(at, 1)
+          flex going, true
+
+          walk case, and(going, is-below(next, body.length))
+            sift pushed-onto(get(body, next), let-name)
+              case some
+                take item
+
+                fork
+                  case has-text(names-of-expression(item), let-name)
+                    save going, false
+                  miss
+                    items.push(item)
+
+                    save next, add(next, 1)
+
+              case none
+                save going, false
+
+          case is-above(items.length, 0)
+            flex later
+              writes-to(slice-statements(body, next), let-name, facts.lend-params)
+
+            flex mutable, ''
+
+            case later
+              save mutable, 'mut '
+
+            flex element, spell-element(let-type, facts)
+            flex collapsed-init, false
+
+            case
+              and
+                is-minimum(items.length, 4)
+                is-equal(element, 'String')
+
+              flex string-literals, make list
+              flex all-plain-strings, true
+
+              walk items
+                take item
+
+                sift plain-string-literal-of(item)
+                  case some
+                    take literal-value
+                    string-literals.push(json-text(literal-value))
+
+                  case none
+                    save all-plain-strings, false
+
+                    halt
+
+              case all-plain-strings
+                lines.push '{pad(depth)}let {mutable}{vname(let-name)}: Vec<String> = [{join-texts(string-literals, ', ')}].iter().map(|s| (*s).to_string()).collect();'
+
+                save collapsed-init, true
+
+            case not(collapsed-init)
+              flex rendered, make list
+
+              walk items
+                take item
+
+                rendered.push
+                  bare
+                    box-pushed
+                      bind list-type, let-type
+                      bind item
+                      bind rendered
+                        owned
+                          bind dispatch
+                          bind value, item
+                          bind st
+                          bind facts
+                      bind facts
+
+              lines.push '{pad(depth)}let {mutable}{vname(let-name)}: Vec<{element}\> = vec![{join-texts(rendered, ', ')}];'
+
+            save at, next
+            save made-vec, true
+
+      miss flex nothing, 0
+
+    case not(made-vec)
+      # collapse runs of >= 4 consecutive discard-result plain
+      # string-literal pushes onto the same list variable into a
+      # single compact `.extend([...])`
+      flex collapsed-pushes, false
+
+      sift push-statement-of(start)
+        case some
+          take first-push
+
+          case
+            not
+              needs-target-temp
+                bind node, first-push.target
+                bind st
+                bind facts
+
+            flex target-name, variable-name-of(first-push.target)
+            flex target-type, expression-type(first-push.target)
+
+            case
+              and
+                not(st.stack-names.has(target-name))
+                not
+                  and
+                    st.lent-names.has(target-name)
+                    is-equal(st.lent-names.get(target-name), 'read')
+                is-equal(element-kind(target-type), 'string')
+                is-equal(spell-element(target-type, facts), 'String')
+
+              sift plain-string-literal-of(first-push.item)
+                case some
+                  take first-literal
+
+                  flex literal-run, make list
+
+                  literal-run.push(json-text(first-literal))
+
+                  flex next, add(at, 1)
+                  flex scanning, true
+
+                  walk case, and(scanning, is-below(next, body.length))
+                    sift push-statement-of(get(body, next))
+                      case some
+                        take next-push
+
+                        fork
+                          case
+                            and
+                              is-variable(next-push.target)
+                              is-equal(variable-name-of(next-push.target), target-name)
+
+                            sift plain-string-literal-of(next-push.item)
+                              case some
+                                take next-literal
+
+                                literal-run.push(json-text(next-literal))
+
+                                save next, add(next, 1)
+
+                              case none
+                                save scanning, false
+                          miss
+                            save scanning, false
+
+                      case none
+                        save scanning, false
+
+                  case is-minimum(literal-run.length, 4)
+                    fork
+                      case is-direct-vec-var(target-name, st)
+                        lines.push '{pad(depth)}{vname(target-name)}.extend([{join-texts(literal-run, ', ')}].iter().map(|s| (*s).to_string()));'
+                      miss
+                        lines.push '{pad(depth)}\{ let mut __b = {vname(target-name)}.borrow_mut(); __b.extend([{join-texts(literal-run, ', ')}].iter().map(|s| (*s).to_string())); \}'
+
+                    save at, next
+                    save collapsed-pushes, true
+
+                case none
+                  flex nothing, 0
+
+        case none
+          flex nothing, 0
+
+      case not(collapsed-pushes)
+        # the three-statement swap of two slots is
+        # `slice::swap`, under one `borrow_mut` where it took
+        # four borrows
+        flex swapped, false
+
+        sift swap-at(body, at)
+          case some
+            take swap
+
+            flex seen
+              view dispatch
+                swap.list
+                true
+                st
+                facts
+
+            flex first
+              as-usize
+                dispatch-emit-expr
+                  bind dispatch
+                  bind node, swap.first
+                  bind st
+                  bind facts
+
+            flex second
+              as-usize
+                dispatch-emit-expr
+                  bind dispatch
+                  bind node, swap.second
+                  bind st
+                  bind facts
+
+            lines.push('{pad(depth)}{seen}.swap({first}, {second});')
+
+            save at, add(at, 3)
+            save swapped, true
+
+          case none
+            flex nothing, 0
+
+        case not(swapped)
+          # a statement that writes nothing (a slot alias read
+          # only once) leaves no line
+          flex line
+            dispatch-emit-statement(dispatch, get(body, at), depth, st, facts)
+
+          case is-present(line)
+            lines.push('{pad(depth)}{line}')
+
+          save at, add(at, 1)
+
+  save st.borrowed-names, outer-borrowed
+  save st.static-str-locals, outer-static-strs
+
+  back join-texts(lines, '\n')
+
+# what a host value bound with this type must be, as the check's
+# message says it: `a text`, `a number`, `a boolean`, or nothing
+# when the type is no primitive
+task host-wanted, mark private
+  take type, like maybe, like type
+  like text
+
+  flex kind, kind-of(type)
+
+  case is-equal(kind, 'string')
+    back 'a text'
+
+  case
+    or
+      is-equal(kind, 'number')
+      is-equal(kind, 'float')
+
+    back 'a number'
+
+  case is-equal(kind, 'boolean')
+    back 'a boolean'
+
+  back ''
+
+# the boxed host value out of its box at the declared type, or
+# `data-mismatch` raised where the binding is, with the words
+# `__termHost` uses on TypeScript
+task host-check, mark private
+  take value, like text
+  take spelled, like text
+  take wanted, like text
+  take name, like text
+  take st, like rust-state
+  like text
+
+  flex raise, '__term_unhandled(__raised)'
+
+  fork
+    case is-present(st.guard-label)
+      save raise, 'break {st.guard-label} std::result::Result::Err(__raised)'
+    miss
+      fork
+        case
+          or
+            st.current-raising
+            is-above(st.guard-depth, 0)
+
+          save raise, 'return std::result::Result::Err(__raised)'
+        miss
+          case st.current-async
+            save raise, 'match __term_unhandled_async(__raised).await \{\}'
+
+  flex found
+    'let __found = if __host.is::<String>() \{ "a text" \} else if __host.is::<i64>() || __host.is::<f64>() \{ "a number" \} else if __host.is::<bool>() \{ "a boolean" \} else \{ "an object" \};'
+
+  flex link
+    'let __link: std::collections::HashMap<String, String> = [("thing".to_string(), "host value".to_string()), ("path".to_string(), "{name}".to_string()), ("reason".to_string(), format!("is \{\} where {wanted} belongs", __found))].into_iter().collect();'
+
+  flex raised
+    'let __raised = TermException(Box::new(TermRaised \{ host: "@fate/data".to_string(), form: "data-mismatch".to_string(), note: "Data does not fit the shape".to_string(), code: String::new(), time: 0, mark: 400, link: std::rc::Rc::new(__link), base: std::rc::Rc::new(()), flow: Vec::new(), kind: "", prop_reader: __term_no_kink_prop \}));'
+
+  # the value as the host gave it: boxed (`Rc<dyn Any>`) or,
+  # from a module Rust types, already concrete, so both are read
+  # through `&dyn Any`
+  flex opened
+    'let __held = {value}; let __any: &dyn std::any::Any = &__held; let __host: &dyn std::any::Any = match __any.downcast_ref::<std::rc::Rc<dyn std::any::Any>>() \{ Some(__boxed) => &**__boxed, None => __any \};'
+
+  back '\{ {opened} match __host.downcast_ref::<{spelled}\>() \{ Some(__v) => __v.clone(), None => \{ {found} {link} {raised} {raise} \} \} \}'
+
+task emit-let
+  take dispatch, like emit-dispatch
+  take node, like statement
+  take st, like rust-state
+  take facts, like rust-facts
+  like text
+
+  sift node
+    case let
+      take name, name let-name
+      take init, name let-init
+      take mutable, name let-mutable
+      take span, name let-span
+      take type, name let-type
+      take foreign, name let-foreign
+
+      case is-present(let-foreign)
+        case let-mutable
+          back 'let mut {vname(let-name)} = {let-foreign};'
+
+        back 'let {vname(let-name)} = {let-foreign};'
+
+      # zero-cost proof erasure: skip dead proof/Prop/mult-0
+      # local bindings
+      case
+        or
+          is-erased-maybe-type
+            bind given, let-type
+            bind inspect-forms, facts.inspect-forms
+            bind erased-vars, st.erased-vars
+          is-erased-maybe-type(expression-type(let-init), facts.inspect-forms, st.erased-vars)
+
+        back ''
+
+      # a local saved under the name of a borrowed record (a
+      # field the arm binds by reference, a borrowed parameter)
+      # is a value of its own: read as the reference, it was
+      # handed bare to a task that borrows it (E0308 expected
+      # `&Maybe<Type>`, found `Maybe<Type>`,
+      # backend-loops.tree's redeclared-lets,
+      # term-self-host-001-2145). The block gives the outer set
+      # back when it ends
+      case st.borrowed-names.has(let-name)
+        flex unborrowed, copy-flags(st.borrowed-names)
+
+        unborrowed.delete(let-name)
+
+        save st.borrowed-names, unborrowed
+
+      case st.static-str-locals.has(let-name)
+        flex unstatic, copy-flags(st.static-str-locals)
+
+        unstatic.delete(let-name)
+
+        save st.static-str-locals, unstatic
+
+      # a bare `save x`, given its value by a later assignment:
+      # declared with its type and no value
+      case declared-later(node)
+        back 'let mut {vname(let-name)}: {spell(let-type, facts)};'
+
+      # a `firm x` backed by a `sift` desugars into a mutable
+      # `__firm_*` placeholder initialized with unit and
+      # assigned in every arm; omit `= ()` so Rust never locks
+      # it to `()`, skip captured placeholders so `cell-vars`
+      # wraps them in `Rc<RefCell<...>>`, and attach the
+      # concrete type when known so diverging or polymorphic arm
+      # RHSs (`make none`, `make list`) never fail with `E0282`
+      case
+        and
+          let-mutable
+          starts-with(let-name, '__firm_')
+          not(st.cell-vars.has(let-name))
+
+        sift let-init
+          case unit
+            case
+              and
+                not(is-unit-type(let-type))
+                not(is-unknown-type(let-type))
+                not(has-unresolved-type-vars(let-type, facts))
+
+              back 'let mut {vname(let-name)}: {spell(let-type, facts)};'
+
+            back 'let mut {vname(let-name)};'
+
+          miss firm keep, 0
+
+      # a local that is a list slot until its last read: a
+      # reference to the slot where something reads it first,
+      # and nothing at all where the last read is the only one
+      sift facts.slot-let-of(node)
+        case some
+          take aliased
+
+          case aliased.kept
+            back 'let {vname(let-name)} = &{vname(aliased.list)}[{as-usize(dispatch-emit-expr(dispatch, aliased.index, st, facts))}];'
+
+          back ''
+
+        case none
+          flex nothing, 0
+
+      # an inner list read out of a list of lists that owns it,
+      # only read after: borrowed from a plain list, and read in
+      # place. Out of a shared cell it is cloned
+      case facts.owns-inner-let(node)
+        sift let-init
+          case member
+            take target, name member-target
+            take name, name member-name
+            take index, name member-index
+
+            flex member-span, span
+
+            sift member-target
+              case variable
+                take name, name variable-name
+
+                flex index
+                  slot-or-literal
+                    bind index, member-index
+                    bind name, member-name
+                    bind span, member-span
+
+                st.lent-names.set(let-name, 'read')
+
+                case st.lent-names.has(variable-name)
+                  back 'let {vname(let-name)} = &{vname(variable-name)}[{as-usize(dispatch-emit-expr(dispatch, index, st, facts))}];'
+
+                st.owned-names.set(let-name, false)
+                note-clone(let-type, st, facts)
+
+                flex list
+                  dispatch-emit-expr
+                    bind dispatch
+                    bind node, member-target
+                    bind st
+                    bind facts
+
+                back 'let {vname(let-name)} = {list}.borrow()[{as-usize(dispatch-emit-expr(dispatch, index, st, facts))}].clone();'
+
+              miss flex nothing, 0
+
+          miss flex nothing, 0
+
+      # a local only ever a map key, made from an ASCII
+      # substring, is a `&str` into the text
+      case facts.is-slice-let(node)
+        save st.borrow-slice, true
+
+        flex slice
+          dispatch-emit-expr
+            bind dispatch
+            bind node, let-init
+            bind st
+            bind facts
+
+        save st.borrow-slice, false
+        back 'let {vname(let-name)}: &str = {slice};'
+
+      # an immutable local initialized from a static string
+      # literal, module `&str` const, or read-only
+      # `const &[&str]` lookup stays a zero-allocation `&str`
+      # local; owned reads materialize `.to_string()` on demand
+      # while borrowed text reads (`rune-at`, `format!`,
+      # comparisons) stay zero-copy
+      case
+        and
+          not(let-mutable)
+          not(st.assigned-vars.has(let-name))
+          not(st.cell-vars.has(let-name))
+          is-equal(kind-of(type-or(let-type, expression-type(let-init))), 'string')
+          is-static-str-init
+            bind init, let-init
+            bind st
+            bind facts
+
+        flex static-rendered, ''
+        flex init-var-name, variable-name-of(let-init)
+
+        fork
+          case
+            and
+              is-present(init-var-name)
+              st.static-str-locals.has(init-var-name)
+              not(st.cell-vars.has(init-var-name))
+
+            save static-rendered, vname(init-var-name)
+          miss
+            flex prev-borrow-slice, st.borrow-slice
+            save st.borrow-slice, true
+
+            save static-rendered
+              dispatch-emit-expr
+                bind dispatch
+                bind node, let-init
+                bind st
+                bind facts
+
+            save st.borrow-slice, prev-borrow-slice
+
+            sift static-text(static-rendered)
+              case some
+                take raw-static
+                save static-rendered, raw-static
+              case none
+                flex nothing, 0
+
+        flex next-static-strs, copy-flags(st.static-str-locals)
+
+        next-static-strs.set(let-name, true)
+
+        save st.static-str-locals, next-static-strs
+        back 'let {vname(let-name)}: &str = {static-rendered};'
+
+      # an owned list local is a plain `Vec`: made empty, or
+      # taken as it is from a fresh task
+      case
+        and
+          st.owned-names.has(let-name)
+          is-equal(kind-of(let-type), 'array')
+
+        flex mutable, ''
+
+        case st.owned-names.get(let-name)
+          save mutable, 'mut '
+
+        # a fixed list of a literal size made by a fill is an
+        # array on the stack
+        case st.stack-names.has(let-name)
+          sift fill-call-of(let-init, facts.fills)
+            case some
+              take fill-at
+
+              sift fill-at.size
+                case integer
+                  take value, name integer-value
+
+                  case
+                    and
+                      is-minimum(integer-value, 0)
+                      is-maximum(integer-value, 4096)
+
+                    back 'let {mutable}{vname(let-name)} = [{bare(dispatch-emit-expr(dispatch, fill-at.item, st, facts))}; {integer-value}];'
+
+                miss flex nothing, 0
+
+            case none
+              flex nothing, 0
+
+        case is-form(let-init, 'call')
+          save st.raw-fresh, true
+
+          flex made
+            dispatch-emit-expr
+              bind dispatch
+              bind node, let-init
+              bind st
+              bind facts
+
+          save st.raw-fresh, false
+          back 'let {mutable}{vname(let-name)} = {made};'
+
+        sift let-init
+          case array
+            take items, name literal-array-items
+
+            case is-above(literal-array-items.length, 0)
+              flex rendered-items, make list
+
+              walk literal-array-items
+                take array-item
+
+                rendered-items.push
+                  bare
+                    box-pushed
+                      bind list-type, let-type
+                      bind item, array-item
+                      bind rendered
+                        owned
+                          bind dispatch
+                          bind value, array-item
+                          bind st
+                          bind facts
+                      bind facts
+
+              back 'let {mutable}{vname(let-name)}: Vec<{spell-element(let-type, facts)}\> = vec![{join-texts(rendered-items, ', ')}];'
+
+          miss flex nothing, 0
+
+        back 'let {mutable}{vname(let-name)}: Vec<{spell-element(let-type, facts)}\> = Vec::new();'
+
+      # an owned hash local is a plain `TermMap<K, V>` with zero
+      # `Rc<RefCell<...>>` allocation or borrow overhead
+      case
+        and
+          st.owned-maps.has(let-name)
+          is-equal(kind-of(let-type), 'map')
+
+        flex map-mutable, ''
+
+        case st.owned-maps.get(let-name)
+          save map-mutable, 'mut '
+
+        flex map-key-type, 'String'
+        flex map-val-type, 'std::rc::Rc<dyn std::any::Any>'
+        flex map-text-key, false
+
+        sift let-type
+          case some
+            take known
+
+            sift known
+              case map
+                take key, name mk
+                take value, name mv
+
+                save map-text-key, is-text make some, mk
+
+                fork
+                  case and(map-text-key, facts.context.text-keys)
+                    save map-key-type, 'TermKey'
+                  miss
+                    save map-key-type, spell-type(mk, facts)
+
+                save map-val-type, spell-type(mv, facts)
+
+              miss flex nothing, 0
+
+          case none
+            flex nothing, 0
+
+        sift let-init
+          case map
+            take entries, name literal-map-entries
+
+            case is-above(literal-map-entries.length, 0)
+              flex rendered-pairs, make list
+
+              walk literal-map-entries
+                take map-entry
+
+                flex rendered-key
+                  bare
+                    owned
+                      bind dispatch
+                      bind value, map-entry.key
+                      bind st
+                      bind facts
+
+                case and(map-text-key, facts.context.text-keys)
+                  save rendered-key
+                    'TermKey::from({str-of(dispatch, map-entry.key, st, facts)})'
+
+                rendered-pairs.push '({rendered-key}, {bare(owned(dispatch, map-entry.value, st, facts))})'
+
+              back 'let {map-mutable}{vname(let-name)}: TermMap<{map-key-type}, {map-val-type}\> = TermMap::from([{join-texts(rendered-pairs, ', ')}]);'
+
+          miss flex nothing, 0
+
+        back 'let {map-mutable}{vname(let-name)}: TermMap<{map-key-type}, {map-val-type}\> = TermMap::new();'
+
+      # A HOST VALUE GIVEN A TYPE IS CHECKED HERE, as
+      # `__termHost` does on TypeScript: a dynamic the host
+      # answered, bound with a text, number or boolean `like`,
+      # raises `data-mismatch` when it is not one
+      flex init-kind
+        kind-of
+          resolved-type
+            bind node, let-init
+            bind st
+            bind facts
+
+      flex host-kind, host-wanted(let-type)
+
+      case
+        and
+          is-present(host-kind)
+          is-equal(init-kind, 'dynamic')
+
+        save st.carries, true
+        back 'let {mut-of(let-name, st)}{vname(let-name)}: {spell(let-type, facts)} = {host-check(dispatch-emit-expr(dispatch, let-init, st, facts), spell(let-type, facts), host-kind, let-name, st)};'
+
+      # the gradual boundary on a binding: the boxed dynamic
+      # re-typed at a declared form is a downcast out of the box
+      case
+        and
+          is-equal(kind-of(let-type), 'named')
+          is-form(let-init, 'member')
+          facts.record-fields.has(named-of(let-type))
+          or
+            is-equal(init-kind, 'unknown')
+            is-equal(init-kind, 'dynamic')
+
+        note-clone(let-type, st, facts)
+
+        flex made
+          dispatch-emit-expr
+            bind dispatch
+            bind node, let-init
+            bind st
+            bind facts
+
+        back 'let {mut-of(let-name, st)}{vname(let-name)} = {made}.downcast_ref::<{spell(let-type, facts)}\>().unwrap().clone();'
+
+      # a local closure handed to a raising record field or
+      # raising slot is emitted raising natively so errors
+      # propagate cleanly instead of unwinding to
+      # `__term_unhandled`
+      flex let-slot, make none
+
+      case is-form(let-init, 'closure')
+        fork
+          case type-raises(let-type)
+            save let-slot, let-type
+          miss
+            case st.local-raising-slots.has(let-name)
+              flex found-slot, st.local-raising-slots.get(let-name)
+              save let-slot, make some, found-slot
+
+      flex let-raising, type-raises(let-slot)
+
+      case is-form(let-init, 'closure')
+        fork
+          case let-raising
+            st.raising-slots.set(let-name, true)
+            st.non-raising-closures.delete(let-name)
+          miss
+            st.non-raising-closures.set(let-name, true)
+            st.raising-slots.delete(let-name)
+
+      # a mutated capture is declared as its `Rc<RefCell>`
+      # handle
+      case st.cell-vars.has(let-name)
+        case let-raising
+          save st.value-slot, let-slot
+          save st.let-closure, true
+
+        flex cell-init
+          dispatch-emit-expr
+            bind dispatch
+            bind node, let-init
+            bind st
+            bind facts
+
+        save st.value-slot, make none
+        save st.let-closure, false
+
+        back 'let {vname(let-name)} = std::rc::Rc::new(std::cell::RefCell::new({cell-init}));'
+
+      # an async closure stored in a local spells its
+      # boxed-future type, so the async block coerces to it
+      flex ann, ''
+
+      sift let-init
+        case closure
+          take params, name closure-params
+          take body, name closure-body
+          take result, name closure-result
+          take async, name closure-async
+
+          case closure-async
+            flex params, make list
+
+            walk closure-params
+              take param
+
+              sift param.type
+                case some
+                  take known
+                  params.push(known)
+
+                case none
+                  flex free, unknown-type()
+
+                  params.push(free)
+
+            flex result, unknown-type()
+
+            sift closure-result
+              case some
+                take known
+                save result, known
+              case none
+                flex nothing, 0
+
+            flex effects, make list
+            effects.push('async')
+
+            case let-raising
+              effects.push('halt failure')
+
+            flex made
+              make type.function
+                bind params
+                bind result
+                bind effects
+
+            save ann, ': {spell-type(made, facts)}'
+
+        miss flex nothing, 0
+
+      # a reassigned function-typed local names its trait-object
+      # type so concrete fn items / closures coerce to
+      # `Rc<dyn Fn>`
+      case
+        and
+          is-absent(ann)
+          st.assigned-vars.has(let-name)
+          is-equal(kind-of(let-type), 'function')
+
+        fork
+          case and(let-raising, not(type-raises(let-type)))
+            save ann, ': {spell(let-slot, facts)}'
+          miss
+            save ann, ': {spell(let-type, facts)}'
+
+      # a local declared `like unknown` or `like dynamic` boxes
+      # its concrete init, and a boxed init is boxed already, an
+      # awaited call answering `unknown` too (held-kind-of-node,
+      # term-self-host-001-1252), and an awaited Term task
+      # answering `dynamic` (term-self-host-001-1853)
+      flex boxed-kind, held-kind-of-node(let-init, facts)
+
+      case
+        and
+          or
+            is-equal(kind-of(let-type), 'unknown')
+            is-equal(kind-of(let-type), 'dynamic')
+          is-unequal(boxed-kind, 'unknown')
+          is-unequal(boxed-kind, 'dynamic')
+
+        flex boxed-init
+          bare
+            box-unknown
+              bind into, let-type
+              bind value, let-init
+              bind rendered
+                owned
+                  bind dispatch
+                  bind value, let-init
+                  bind st
+                  bind facts
+              bind facts
+
+        back 'let {mut-of(let-name, st)}{vname(let-name)}: std::rc::Rc<dyn std::any::Any> = {boxed-init};'
+
+      # a call whose type argument nothing constrains: the
+      # argument is any type, so the binding names it `()`
+      flex init-call, false
+
+      sift let-init
+        case call
+          save init-call, true
+        case await
+          take expr, name await-expr
+          save init-call, is-form(await-expr, 'call')
+        miss flex nothing, 0
+
+      flex free, make list
+
+      case
+        and
+          init-call
+          is-equal(kind-of(let-type), 'named')
+          is-above(args-of(let-type).length, 0)
+
+        walk collect-vars(let-type)
+          take id
+
+          case not(facts.context.var-names.has(id))
+            case not(has-number(free, id))
+              free.push id
+
+      case is-above(free.length, 0)
+        flex context, facts.context
+        flex saved, context.var-names
+        flex widened, make hash
+
+        walk saved.keys()
+          take id
+
+          widened.set(id, saved.get(id))
+
+        walk free
+          take id
+
+          widened.set(id, '()')
+
+        save context.var-names, widened
+        flex closed, spell(let-type, facts)
+        save context.var-names, saved
+
+        back 'let {mut-of(let-name, st)}{vname(let-name)}: {closed} = {bare(owned(dispatch, let-init, st, facts))};'
+
+      # a case of a generic form built bare whose type argument
+      # only a later use pins: the binding names its type
+      case
+        and
+          is-absent(ann)
+          is-form(let-init, 'record')
+          is-equal(kind-of(let-type), 'named')
+          is-above(args-of(let-type).length, 0)
+
+        case is-equal(collect-vars(let-type).length, 0)
+          back 'let {mut-of(let-name, st)}{vname(let-name)}: {spell(let-type, facts)} = {bare(owned(dispatch, let-init, st, facts))};'
+
+      flex annotation, ann
+
+      case is-absent(ann)
+        save annotation, empty-annotation(let-init, facts.context)
+
+      # a generic case saved here and again later: its free type
+      # argument is read off the later save (item 1871)
+      flex infer
+        and
+          is-unequal(mut-of(let-name, st), '')
+          is-form(let-init, 'record')
+
+      save st.infer-free, infer
+
+      case let-raising
+        save st.value-slot, let-slot
+        save st.let-closure, true
+
+      flex init-text
+        bare
+          owned
+            bind dispatch
+            bind value, let-init
+            bind st
+            bind facts
+
+      save st.value-slot, make none
+      save st.let-closure, false
+      save st.infer-free, false
+
+      back 'let {mut-of(let-name, st)}{vname(let-name)}{annotation} = {init-text};'
+
+    miss back ''
+
+task is-simple, mark private
+  take node, like expression
+  like boolean
+
+  flex form, form-of(node)
+
+  back
+    or
+      is-equal(form, 'variable')
+      is-equal(form, 'integer')
+      is-equal(form, 'float')
+      is-equal(form, 'boolean')
+
+# a text variable appended to in place: `s.push_str(..)` where
+# `format!` copied the whole text
+task emit-append, mark private
+  take dispatch, like emit-dispatch
+  take append, like text-append
+  take st, like rust-state
+  take facts, like rust-facts
+  like text
+
+  flex pushed, vname(append.name)
+  flex parts, make list
+
+  sift append.rest
+    case template
+      take parts, name template-parts
+      save parts, template-parts
+    miss flex nothing, 0
+
+  # a literal: one character is `push` (clippy:
+  # single_char_add_str), more is `push_str`
+  flex all-chunks, true
+  flex literal-parts, make list
+
+  walk parts
+    take part
+
+    sift part
+      case chunk
+        take chunk-value
+        literal-parts.push(chunk-value)
+      case value
+        save all-chunks, false
+
+  firm literal, join-texts(literal-parts, '')
+
+  case all-chunks
+    case is-equal(to-runes(literal).length, 1)
+      back '{pushed}.push({rust-char(literal)});'
+
+    back '{pushed}.push_str({rust-string(literal)});'
+
+  # the one value appended, when the rest is exactly one value
+  flex only, make none
+
+  case is-equal(parts.length, 1)
+    sift get(parts, 0)
+      case value
+        take part-value
+        save only, make some, part-value
+      case chunk
+        flex nothing, 0
+
+  sift only
+    case some
+      take value
+
+      sift value
+        case call
+          take callee, name call-callee
+          take args, name call-args
+
+          sift call-callee
+            case member
+              sift string-call(call-callee)
+                case some
+                  take text
+
+                  # one character of an ASCII text is pushed as
+                  # the char
+                  case
+                    and
+                      facts.is-ascii(text.target)
+                      or
+                        is-same(text.op, 'runeAt')
+                        is-equal(text.op, 'charAt')
+                        is-equal(text.op, 'at')
+
+                    flex bytes
+                      bytes-of
+                        bind dispatch
+                        bind target, text.target
+                        bind st
+                        bind facts
+
+                    flex index
+                      bare(dispatch-emit-expr(dispatch, get(call-args, 0), st, facts))
+
+                    back '\{ let b = {bytes}; let i = {index}; if i >= 0 && (i as usize) < b.len() \{ {pushed}.push(b[i as usize] as char); \} \}'
+
+                  # one character read through a cursor is
+                  # pushed as the char. Only a read of one
+                  # character is: a substring or slice through
+                  # the same cursor may span any number, and
+                  # pushing its first character alone dropped
+                  # the rest (item term-self-host-001-1847)
+                  sift facts.cursor-of(value)
+                    case some
+                      take cursor
+
+                      case
+                        or
+                          is-same(text.op, 'runeAt')
+                          is-equal(text.op, 'charAt')
+                          is-equal(text.op, 'at')
+
+                        flex s
+                          str-of
+                            bind dispatch
+                            bind target, text.target
+                            bind st
+                            bind facts
+
+                        flex index
+                          bare
+                            dispatch-emit-expr(dispatch, get(call-args, 0), st, facts)
+
+                        back 'if let Some(c) = term_cursor({s}, {index}, &mut {cursor-name(cursor)}) \{ {pushed}.push(c); \}'
+
+                    case none
+                      flex nothing, 0
+
+                case none
+                  flex nothing, 0
+
+            miss flex nothing, 0
+
+        miss flex nothing, 0
+
+      # one text value alone is pushed as itself, borrowed; the
+      # text itself is copied first
+      case text-valued(value)
+        case is-equal(variable-name-of(value), append.name)
+          back '{pushed}.push_str(&{pushed}.clone());'
+
+        back '{pushed}.push_str(&{bare(dispatch-emit-expr(dispatch, value, st, facts))});'
+
+    case none
+      flex nothing, 0
+
+  back '{pushed}.push_str(&{dispatch-emit-expr(dispatch, append.rest, st, facts)});'
+
+# an unindexed member chain rooted at a narrowed match subject
+# (`one/span` or `one/span/file`) whose inner steps are value
+# fields rather than `mark shared` handles or collections
+task arm-write-target, mark private
+  take target, like expression
+  take st, like rust-state
+  take facts, like rust-facts
+  like maybe arm-target
+
+  sift target
+    case member
+      take target, name member-target
+      take name, name member-name
+      take index, name member-index
+
+      sift member-index
+        case some
+          back make none
+        case none
+          flex nothing, 0
+
+      flex target-kind, kind-of-node(member-target)
+
+      case
+        or
+          and
+            is-digit-text(member-name)
+            is-equal(target-kind, 'array')
+          is-shared(expression-type(member-target), facts)
+
+        back make none
+
+      sift member-target
+        case variable
+          take name, name arm-root
+
+          case st.narrowing.has(arm-root)
+            flex arm-label, st.narrowing.get(arm-root)
+
+            firm case-fields
+              arm-case-fields
+                bind target, member-target
+                bind label, arm-label
+                bind facts
+
+            case has-text(case-fields, member-name)
+              flex made
+                make arm-target
+                  bind root, member-target
+                  bind label, arm-label
+                  bind field, member-name
+                  bind suffix, make list
+
+              back make some, made
+
+          back make none
+
+        case member
+          firm nested-target
+            arm-write-target
+              bind target, member-target
+              bind st
+              bind facts
+
+          sift nested-target
+            case some
+              take inner
+
+              flex suffix, make list
+
+              walk inner.suffix
+                take part
+
+                suffix.push(part)
+
+              suffix.push(member-name)
+
+              flex made
+                make arm-target
+                  bind root, inner.root
+                  bind label, inner.label
+                  bind field, inner.field
+                  bind suffix
+
+              back make some, made
+
+            case none
+              back make none
+
+        miss back make none
+
+    miss back make none
+
+# a field (or nested value subfield) of a match subject written
+# in the arm that narrowed it to `label`: the value is read
+# first (a clone of the subject when it holds it), then the
+# subject's case is written through `&mut`, its payload made
+# unique when an `Rc` shares it (decision 115 section 3)
+task arm-write, mark private
+  take dispatch, like emit-dispatch
+  take assign-target, like expression
+  take found, like arm-target
+  take op, like text
+  take value, like expression
+  take st, like rust-state
+  take facts, like rust-facts
+  like text
+
+  flex target, found.root
+  flex label, found.label
+  flex field-name, found.field
+  flex subject-name, variable-name-of(target)
+  flex owner, named-of(expression-type(target))
+
+  case
+    and
+      is-absent(owner)
+      facts.variant-owner.has(label)
+
+    save owner, facts.variant-owner.get(label)
+
+  flex key, '{label}/{field-name}'
+
+  flex payload
+    payload-of
+      bind owner
+      bind label
+      bind facts
+
+  flex has-payload, false
+
+  sift payload
+    case some
+      save has-payload, true
+    case none
+      flex nothing, 0
+
+  flex tail-parts, make list
+
+  walk found.suffix
+    take sub
+
+    tail-parts.push('.{snake(sub)}')
+
+  firm tail, join-texts(tail-parts, '')
+
+  flex nested, is-above(found.suffix.length, 0)
+  flex holder, 'std::rc::Rc'
+
+  case facts.boxed-forms.has(owner)
+    save holder, 'Box'
+
+  flex value-text, ''
+
+  fork
+    case is-equal(variable-name-of(value), subject-name)
+      save value-text, '{vname(subject-name)}.clone()'
+
+      case
+        and
+          not(nested)
+          not(has-payload)
+          facts.recursive-fields.has(key)
+
+        firm boxed-value-text, '{holder}::new({value-text})'
+        save value-text, boxed-value-text
+    miss
+      fork
+        case and(not(nested), facts.field-lists.has(key))
+          save value-text
+            plain-list
+              bind dispatch
+              bind value
+              bind st
+              bind facts
+        miss
+          save st.infer-free, is-form(value, 'record')
+
+          flex assigned-text
+            owned
+              bind dispatch
+              bind value
+              bind st
+              bind facts
+
+          save st.infer-free, false
+
+          save value-text
+            bare
+              box-unknown(expression-type(assign-target), value, assigned-text, facts)
+
+          case
+            and
+              not(nested)
+              not(has-payload)
+              facts.recursive-fields.has(key)
+
+            firm boxed-value-text, '{holder}::new({value-text})'
+            save value-text, boxed-value-text
+
+  flex subject-text, vname(subject-name)
+
+  case st.cell-vars.has(subject-name)
+    save subject-text, '*{vname(subject-name)}.borrow_mut()'
+
+  case has-payload
+    flex through, '__w'
+
+    case not(facts.boxed-forms.has(owner))
+      save through, 'std::rc::Rc::make_mut(__w)'
+
+    back '\{ let __arm = {value-text}; if let {pascal(owner)}::{pascal(label)}(__w) = &mut {subject-text} \{ {through}.{snake(field-name)}{tail} {op} __arm; \} \}'
+
+  case not(nested)
+    back '\{ let __arm = {value-text}; if let {pascal(owner)}::{pascal(label)} \{ {snake(field-name)}: __w, .. \} = &mut {subject-text} \{ *__w {op} __arm; \} \}'
+
+  flex deref-target, '(*__w){tail}'
+
+  case facts.recursive-fields.has(key)
+    fork
+      case facts.boxed-forms.has(owner)
+        save deref-target, '(**__w){tail}'
+      miss
+        save deref-target, 'std::rc::Rc::make_mut(__w){tail}'
+
+  back '\{ let __arm = {value-text}; if let {pascal(owner)}::{pascal(label)} \{ {snake(field-name)}: __w, .. \} = &mut {subject-text} \{ {deref-target} {op} __arm; \} \}'
+
+task emit-assign
+  take dispatch, like emit-dispatch
+  take node, like statement
+  take st, like rust-state
+  take facts, like rust-facts
+  like text
+
+  sift node
+    case assign
+      take target, name assign-target
+      take op, name assign-op
+      take value, name assign-value
+      take span, name assign-span
+
+      flex op, to-text(assign-op)
+      flex target-name, variable-name-of(assign-target)
+
+      # a write to a module slot fills the thread_local's Option
+      case
+        and
+          is-variable(assign-target)
+          facts.module-slots.has(target-name)
+          not(st.local-names.has(target-name))
+
+        back '\{ let __slot_value = {bare(owned(dispatch, assign-value, st, facts))}; {module-const-name(target-name)}.with(|v| *v.borrow_mut() = Some(__slot_value)); \}'
+
+      sift assign-target
+        case member
+          take target, name member-target
+          take name, name member-name
+          take index, name member-index
+
+          flex has-index, false
+
+          sift member-index
+            case some
+              save has-index, true
+            case none
+              flex nothing, 0
+
+          # a write to a field of a `mark shared` value goes
+          # through its handle, the value computed first
+          case
+            and
+              not(has-index)
+              is-shared(expression-type(member-target), facts)
+
+            # into a field typed `unknown` or `dynamic` the
+            # value goes boxed, as a construction's field does:
+            # bare, a concrete value failed rustc (E0308
+            # expected `Rc<dyn Any>`, found `DevServer`,
+            # term-self-host-001-1094)
+            flex value
+              bare
+                box-unknown(expression-type(assign-target), assign-value, owned(dispatch, assign-value, st, facts), facts)
+
+            invalidate-narrowed-type-prefix(st, plain-path-key(assign-target))
+            back '\{ let __shared_value = {value}; {member-path(dispatch, member-target, st, facts)}.borrow_mut().{snake(member-name)} {op} __shared_value; \}'
+
+          # a field (or nested value subfield) of a match
+          # subject written in the arm that narrowed it: the
+          # subject's own case is written, never the arm's local
+          # (decision 115 section 3)
+          firm written-target
+            arm-write-target
+              bind target, assign-target
+              bind st
+              bind facts
+
+          sift written-target
+            case some
+              take found
+
+              back
+                arm-write
+                  bind dispatch
+                  bind assign-target
+                  bind found
+                  bind op
+                  bind value, assign-value
+                  bind st
+                  bind facts
+
+            case none
+              flex nothing, 0
+
+          # a write to a list slot or a map entry by a computed
+          # key goes through `borrow_mut`, the value and the key
+          # computed first. A literal slot, `save xs/0, ...`, is
+          # a member named `0`: the same write at that index
+          flex literal, false
+
+          case
+            and
+              not(has-index)
+              is-digit-text(member-name)
+              is-equal(kind-of-node(member-target), 'array')
+
+            save literal, true
+
+          case or(has-index, literal)
+            flex slot
+              slot-or-literal
+                bind index, member-index
+                bind name, member-name
+                bind span
+
+            flex kind, kind-of-node(member-target)
+            flex named, named-of(expression-type(member-target))
+
+            case
+              or
+                is-equal(kind, 'array')
+                is-equal(named, 'list')
+
+              # inside a lifted parallel turn, a slot write
+              # records the value into its per-slot Option local
+              case
+                and
+                  has-index
+                  is-equal(op, '=')
+                  is-above(st.parallel-slots.keys().length, 0)
+
+                flex slot-var, variable-name-of(member-target)
+
+                case
+                  and
+                    is-present(slot-var)
+                    st.parallel-slots.has(slot-var)
+
+                  flex slot-at, st.parallel-slots.get(slot-var)
+                  back '__slot_{slot-at} = Some({bare(owned(dispatch, assign-value, st, facts))});'
+
+              # a `Copy` variable or literal written at a
+              # variable or literal index borrows nothing
+              case
+                and
+                  is-simple(assign-value)
+                  copy-type(expression-type(assign-value))
+                  is-simple(slot)
+                  not(and(is-variable(assign-value), st.cell-vars.has(variable-name-of(assign-value))))
+
+                flex seen
+                  view dispatch
+                    member-target
+                    true
+                    st
+                    facts
+
+                flex at
+                  as-usize
+                    dispatch-emit-expr
+                      bind dispatch
+                      bind node, slot
+                      bind st
+                      bind facts
+
+                back '{seen}[{at}] {op} {dispatch-emit-expr(dispatch, assign-value, st, facts)};'
+
+              flex value
+                bare
+                  owned
+                    bind dispatch
+                    bind value, assign-value
+                    bind st
+                    bind facts
+
+              flex at
+                as-usize
+                  dispatch-emit-expr
+                    bind dispatch
+                    bind node, slot
+                    bind st
+                    bind facts
+
+              back '\{ let __index_value = {value}; let __index = {at}; {view dispatch, member-target, true, st, facts}[__index] {op} __index_value; \}'
+
+            case
+              and
+                or
+                  is-equal(kind, 'map')
+                  is-equal(named, 'hash')
+                is-equal(op, '=')
+                has-index
+
+              flex key, ''
+
+              # a key is text when the map says so, which holds
+              # where the key's own type was never written down:
+              # a local saved from a generic call
+              # (`save key, get(fields, 0)`)
+              flex text-key, is-text(expression-type(slot))
+              flex map-val-type, make none
+
+              sift expression-type(member-target)
+                case some
+                  take known
+
+                  sift known
+                    case map
+                      take key, name map-key
+                      take value, name map-value
+
+                      save map-val-type, make some, map-value
+
+                      case is-text make some, map-key
+                        save text-key, true
+
+                    miss flex nothing, 0
+
+                case none
+                  flex nothing, 0
+
+              fork
+                case and(facts.context.text-keys, text-key)
+                  save key, 'TermKey::from({str-of(dispatch, slot, st, facts)})'
+                miss
+                  save key
+                    bare
+                      owned
+                        bind dispatch
+                        bind value, slot
+                        bind st
+                        bind facts
+
+              flex value
+                bare
+                  box-unknown
+                    bind into, map-val-type
+                    bind value, assign-value
+                    bind rendered
+                      owned
+                        bind dispatch
+                        bind value, assign-value
+                        bind st
+                        bind facts
+                    bind facts
+
+              flex map-assign-name, variable-name-of(member-target)
+
+              case
+                and
+                  is-present(map-assign-name)
+                  st.owned-maps.has(map-assign-name)
+
+                back '\{ let __index_value = {value}; let __index = {key}; {vname(map-assign-name)}.insert(__index, __index_value); \}'
+
+              back '\{ let __index_value = {value}; let __index = {key}; {dispatch-emit-expr(dispatch, member-target, st, facts)}.borrow_mut().insert(__index, __index_value); \}'
+
+        miss flex nothing, 0
+
+      # a text variable reset to the empty text keeps its
+      # storage, `s.clear()`
+      flex target-kind, kind-of-node(assign-target)
+
+      case
+        and
+          is-equal(op, '=')
+          is-variable(assign-target)
+          is-equal(target-kind, 'string')
+          empty-text(make some, assign-value)
+          not(st.cell-vars.has(target-name))
+          not(st.borrowed-names.has(target-name))
+
+        back '{vname(target-name)}.clear();'
+
+      # an append to a text variable writes in place
+      sift text-append-of(node)
+        case some
+          take append
+
+          case not(st.cell-vars.has(append.name))
+            back
+              emit-append
+                bind dispatch
+                bind append
+                bind st
+                bind facts
+
+        case none
+          flex nothing, 0
+
+      sift cell-assign-target(assign-target, st)
+        case some
+          take cell-target
+
+          flex cell-value
+            bare
+              dispatch-emit-expr
+                bind dispatch
+                bind node, assign-value
+                bind st
+                bind facts
+
+          case is-equal(op, '=')
+            save cell-value
+              bare
+                box-unknown(expression-type(assign-target), assign-value, cell-value, facts)
+
+          back '\{ let __cell_value = {cell-value}; {cell-target} {op} __cell_value; \}'
+
+        case none
+          flex nothing, 0
+
+      # `i = i + 1` is `i += 1` where the arithmetic is written
+      # plain: a step the range fact proved, or a float
+      case
+        and
+          is-equal(op, '=')
+          is-variable(assign-target)
+
+        sift assign-value
+          case binary
+            take op, name binary-op
+            take left, name binary-left
+            take right, name binary-right
+
+            flex step-op, to-text(binary-op)
+            flex same, is-equal(variable-name-of(binary-left), target-name)
+            flex right-text, is-equal(kind-of-node(binary-right), 'string')
+
+            case
+              and
+                rust-step-arith-ops.has(step-op)
+                same
+                or
+                  facts.is-proven(assign-value)
+                  is-equal(kind-of-node(assign-value), 'float')
+                not(right-text)
+
+              flex target
+                dispatch-emit-expr
+                  bind dispatch
+                  bind node, assign-target
+                  bind st
+                  bind facts
+
+              back '{target} {step-op}= {bare(dispatch-emit-expr(dispatch, binary-right, st, facts))};'
+
+            # any other step the emitter already wrote as plain
+            # arithmetic: compound exactly when it is plain
+            case
+              and
+                rust-plain-arith-ops.has(step-op)
+                same
+                not(right-text)
+
+              flex target
+                dispatch-emit-expr
+                  bind dispatch
+                  bind node, assign-target
+                  bind st
+                  bind facts
+
+              flex right
+                dispatch-emit-expr
+                  bind dispatch
+                  bind node, binary-right
+                  bind st
+                  bind facts
+
+              firm owned-assign-value
+                owned
+                  bind dispatch
+                  bind value, assign-value
+                  bind st
+                  bind facts
+
+              case is-equal(bare(owned-assign-value), '{target} {step-op} {right}')
+                back '{target} {step-op}= {bare(right)};'
+
+          miss flex nothing, 0
+
+      case is-equal(op, '=')
+        save st.infer-free, is-form(assign-value, 'record')
+
+        flex assigned-text
+          owned
+            bind dispatch
+            bind value, assign-value
+            bind st
+            bind facts
+
+        save st.infer-free, false
+
+        invalidate-narrowed-type-prefix(st, plain-path-key(assign-target))
+
+        flex target
+          dispatch-emit-expr
+            bind dispatch
+            bind node, assign-target
+            bind st
+            bind facts
+
+        # a local or a field that holds an `unknown` or
+        # `dynamic`, saved again with a typed value, takes it
+        # boxed, as a construction's field and a shared field
+        # do: bare, rustc refused it (E0308 expected
+        # `Rc<dyn Any>`, found `String`, worker-casting.tree's
+        # `save app-dir, project-root`, term-self-host-001-1431)
+        # a generic case saved again is read off the local's
+        # other saves too: `save summary, make none` after a
+        # `make(some, x)` was `Maybe::<()>::None` into a
+        # `Maybe<Rc<dyn Any>>` (knit/run-report.tree, item 1871)
+        flex value
+          bare
+            box-unknown(expression-type(assign-target), assign-value, assigned-text, facts)
+
+        # a list reassigned from a value that borrows it: the
+        # value computes first, in its own statement
+        case
+          and
+            is-variable(assign-target)
+            borrows-name(value, target)
+
+          back '\{ let __assigned = {value}; {target} = __assigned; \}'
+
+        back '{target} = {value};'
+
+      flex target
+        dispatch-emit-expr
+          bind dispatch
+          bind node, assign-target
+          bind st
+          bind facts
+
+      back '{target} {op} {bare(dispatch-emit-expr(dispatch, assign-value, st, facts))};'
+
+    miss back ''
+
+task emit-push-item, mark private
+  take dispatch, like emit-dispatch
+  take list-type, like maybe, like type
+  take item, like expression
+  take st, like rust-state
+  take facts, like rust-facts
+  like text
+
+  flex outer-slot, st.value-slot
+
+  sift element-of(list-type)
+    case some
+      take elem
+
+      case
+        is-equal
+          kind-of(make some, elem)
+          'function'
+
+        save st.value-slot, make some, elem
+
+    case none
+      flex nothing, 0
+
+  flex rendered
+    owned
+      bind dispatch
+      bind value, item
+      bind st
+      bind facts
+
+  save st.value-slot, outer-slot
+
+  back
+    bare
+      box-pushed
+        bind list-type
+        bind item
+        bind rendered
+        bind facts
+
+task emit-expression-statement
+  take dispatch, like emit-dispatch
+  take node, like statement
+  take st, like rust-state
+  take facts, like rust-facts
+  like text
+
+  sift node
+    case expression
+      take expr, name expression-expr
+
+      # zero-cost proof erasure: skip standalone dead proof
+      # expressions
+      case
+        is-erased-maybe-type expression-type(expression-expr)
+          facts.inspect-forms
+          st.erased-vars
+
+        back ''
+
+      # unit expression in statement position (e.g. `pass`)
+      # emits warning-free `();`
+      sift expression-expr
+        case unit
+          back '();'
+        miss flex nothing, 0
+
+      # a statement-position push whose return length is unused
+      # avoids the 7-line return-length block for owned, lent,
+      # and shared local lists
+      sift push-statement-of(node)
+        case some
+          take pushed
+
+          case
+            not
+              needs-target-temp
+                bind node, pushed.target
+                bind st
+                bind facts
+
+            flex list-name, variable-name-of(pushed.target)
+
+            case
+              and
+                not(st.stack-names.has(list-name))
+                not
+                  and
+                    st.lent-names.has(list-name)
+                    is-equal(st.lent-names.get(list-name), 'read')
+
+              flex rendered-item
+                emit-push-item dispatch
+                  expression-type(pushed.target)
+                  pushed.item
+                  st
+                  facts
+
+              flex simple-item
+                is-simple-non-borrowing-push-item
+                  bind item, pushed.item
+                  bind list-name
+                  bind st
+                  bind facts
+
+              case is-direct-vec-var(list-name, st)
+                case
+                  or
+                    simple-item
+                    and
+                      st.owned-names.has(list-name)
+                      not(has-text(names-of-expression(pushed.item), list-name))
+
+                  back '{vname(list-name)}.push({rendered-item});'
+
+                back '\{ let __item = {rendered-item}; {vname(list-name)}.push(__item); \}'
+
+              case simple-item
+                back '{vname(list-name)}.borrow_mut().push({rendered-item});'
+
+              back '\{ let __item = {rendered-item}; {vname(list-name)}.borrow_mut().push(__item); \}'
+
+        case none
+          flex nothing, 0
+
+      # a map entry updated from its own value is one probe
+      # through `upsert`
+      sift map-update-of(node)
+        case some
+          take update
+
+          flex map-name, variable-name-of(update.map)
+          flex value-kind, map-value-kind(expression-type(update.map))
+
+          case
+            and
+              is-present(map-name)
+              not(st.cell-vars.has(map-name))
+              or
+                not(facts.module-consts.has(map-name))
+                st.local-names.has(map-name)
+              is-equal(kind-of-node(update.map), 'map')
+              or
+                is-equal(value-kind, 'number')
+                is-equal(value-kind, 'float')
+
+            flex step
+              bare
+                dispatch-emit-expr
+                  bind dispatch
+                  bind node, update.step
+                  bind st
+                  bind facts
+
+            flex write, '*__value += __upsert_step;'
+
+            case is-equal(value-kind, 'number')
+              save write
+                '*__value = i64::checked_add(*__value, __upsert_step).expect("excess: a number past i64");'
+
+            flex fallback
+              bare
+                dispatch-emit-expr
+                  bind dispatch
+                  bind node, update.fallback
+                  bind st
+                  bind facts
+
+            flex key-init, ''
+            flex upsert, ''
+
+            fork
+              case is-text(expression-type(update.key))
+                save key-init
+                  'let __upsert_key = {bare(owned(dispatch, update.key, st, facts))};'
+
+                save upsert, 'upsert_ref::<str>(__upsert_key.as_str()'
+              miss
+                save key-init
+                  'let __upsert_key = {bare(owned(dispatch, update.key, st, facts))};'
+
+                save upsert, 'upsert(__upsert_key'
+
+            case st.owned-maps.has(map-name)
+              back '\{ {key-init} let __upsert_fallback = {fallback}; let __upsert_step = {step}; let __value = {vname(map-name)}.{upsert}, __upsert_fallback); {write} \}'
+
+            back '\{ {key-init} let __upsert_fallback = {fallback}; let __upsert_step = {step}; let mut __map = {vname(map-name)}.borrow_mut(); let __value = __map.{upsert}, __upsert_fallback); {write} \}'
+
+        case none
+          flex nothing, 0
+
+      back '{dispatch-emit-expr(dispatch, expression-expr, st, facts)};'
+
+    miss back ''
+
+task emit-return
+  take dispatch, like emit-dispatch
+  take node, like statement
+  take st, like rust-state
+  take facts, like rust-facts
+  like text
+
+  sift node
+    case return
+      take value, name return-value
+
+      # Self-tail-call loop lowering: when the enclosing
+      # function is lowered to `'__tco: loop`, rewrite self-tail
+      # `return f(a0, a1, ...)` into parallel temp evaluation +
+      # parameter reassignment + `continue '__tco;`.
+      case
+        and
+          st.tco-active
+          is-equal(st.closure-depth, 0)
+          facts.is-tail-return(node)
+
+        sift return-value
+          case some
+            take known
+
+            sift known
+              case call
+                take callee, name tco-callee
+                take args, name tco-args
+
+                case
+                  and
+                    is-equal(variable-name-of(tco-callee), st.current-fn)
+                    is-equal(tco-args.length, st.tco-params.length)
+
+                  flex binds, make list
+                  flex assigns, make list
+
+                  walk tco-args
+                    take arg-expr
+                    take arg-idx
+
+                    binds.push 'let __tco_{arg-idx} = {bare(owned(dispatch, arg-expr, st, facts))};'
+                    assigns.push('__tco_param_{arg-idx} = __tco_{arg-idx};')
+
+                  back '\{ {join-texts(binds, ' ')} {join-texts(assigns, ' ')} continue \'__tco; \}'
+
+              miss flex nothing, 0
+
+          case none
+            flex nothing, 0
+
+      flex value, '()'
+      flex has-value, false
+      flex value-kind, ''
+      flex is-member, false
+      flex call-value, false
+
+      sift return-value
+        case some
+          take known
+
+          save has-value, true
+          save is-member, is-form(known, 'member')
+
+          # a closure sent back goes in the task's declared
+          # result, so a result that raises makes it a raising
+          # closure (`Result` answers), as a closure into a
+          # raising argument slot is (term-self-host-001-1101)
+          flex outer-slot, st.value-slot
+
+          case
+            and
+              is-form(known, 'closure')
+              is-equal(kind-of(st.current-result), 'function')
+
+            save st.value-slot, st.current-result
+
+          # an owned list local leaves whole: the Vec itself
+          # from a fresh task, otherwise into the shared cell
+          flex known-name, variable-name-of(known)
+
+          flex owned-out
+            and
+              is-present(known-name)
+              st.owned-names.has(known-name)
+              is-equal(st.closure-depth, 0)
+
+          # a value held by reference (a borrowed parameter or a
+          # record field bound by reference in a borrowed match
+          # arm) or a field read off one is cloned out on return
+          flex off-borrow, false
+
+          sift known
+            case variable
+              take name, name variable-name
+              save off-borrow, st.borrowed-names.has(variable-name)
+
+            case member
+              take target, name member-target
+              take name, name member-name
+              take index, name member-index
+
+              sift member-index
+                case none
+                  flex root, plain-member-root(member-target)
+
+                  save off-borrow
+                    and
+                      is-present(root)
+                      st.borrowed-names.has(root)
+
+                case some
+                  flex nothing, 0
+
+            miss flex nothing, 0
+
+          fork
+            case owned-out
+              fork
+                case st.emitting-fresh
+                  save value, vname(known-name)
+                miss
+                  # the shared cell is the list's own value, so
+                  # a task answering `unknown` or `dynamic`
+                  # boxes the cell, the `Rc<RefCell<Vec>>` a
+                  # `case list` arm downcasts to
+                  # (term-self-host-001-0885)
+                  save value
+                    bare
+                      box-unknown
+                        bind into, st.current-result
+                        bind value, known
+                        bind rendered
+                          'std::rc::Rc::new(std::cell::RefCell::new({vname(known-name)}))'
+                        bind facts
+            miss
+              fork
+                case
+                  and
+                    st.fn-returns-array
+                    is-native-call(known, facts)
+
+                  save value
+                    wrap-list
+                      dispatch-emit-expr
+                        bind dispatch
+                        bind node, known
+                        bind st
+                        bind facts
+                miss
+                  flex rendered, ''
+
+                  fork
+                    case
+                      or
+                        is-above(st.closure-depth, 0)
+                        is-above(st.guard-depth, 0)
+                        off-borrow
+
+                      save rendered
+                        owned
+                          bind dispatch
+                          bind value, known
+                          bind st
+                          bind facts
+                    miss
+                      save rendered
+                        dispatch-emit-expr
+                          bind dispatch
+                          bind node, known
+                          bind st
+                          bind facts
+
+                  save value
+                    bare
+                      box-unknown
+                        bind into, st.current-result
+                        bind value, known
+                        bind rendered
+                        bind facts
+
+          save st.value-slot, outer-slot
+
+          # the gradual boundary: an unknown-typed value
+          # returned at a declared form type downcasts
+          sift known
+            case await
+              take expr, name await-expr
+
+              save value-kind
+                kind-of(type-or(expression-type(known), expression-type(await-expr)))
+
+            miss
+              firm known-type
+                resolved-type
+                  bind node, known
+                  bind st
+                  bind facts
+
+              save value-kind, kind-of(known-type)
+
+          save call-value, shim-call(known, facts)
+
+        case none
+          flex nothing, 0
+
+      flex result, st.current-result
+      flex result-kind, kind-of(result)
+      flex result-name, named-of(result)
+      flex generic, is-equal(result-kind, 'variable')
+
+      case
+        and
+          is-equal(result-kind, 'named')
+          is-equal(result-name.length, 1)
+          is-lower-letter(result-name)
+          is-equal(args-of(result).length, 0)
+          not(facts.record-fields.has(result-name))
+
+        save generic, true
+
+      flex unknown-value
+        or
+          is-equal(value-kind, 'unknown')
+          is-equal(value-kind, 'dynamic')
+
+      flex concrete-result
+        and
+          is-present(result-kind)
+          is-unequal(result-kind, 'unknown')
+          is-unequal(result-kind, 'dynamic')
+          is-unequal(result-kind, 'unit')
+          not(generic)
+
+      flex native-return, false
+
+      sift return-value
+        case some
+          take known
+
+          flex caught-text, false
+
+          sift known
+            case member
+              take target, name member-target
+              take name, name member-name
+              take index, name member-index
+
+              sift member-index
+                case none
+                  flex target-name, variable-name-of(member-target)
+
+                  case
+                    and
+                      st.caught-names.has(target-name)
+                      or
+                        is-equal(member-name, 'note')
+                        is-equal(member-name, 'form')
+
+                    save caught-text, true
+
+                case some
+                  flex nothing, 0
+
+            miss flex nothing, 0
+
+          save native-return
+            or
+              is-native-call(known, facts)
+              is-caught-prop-expr(known)
+              caught-text
+
+        case none
+          flex nothing, 0
+
+      flex casted, value
+
+      fork
+        case
+          and
+            has-value
+            unknown-value
+            concrete-result
+            not(native-return)
+
+          save casted
+            '({value}).downcast_ref::<{spell(result, facts)}\>().unwrap().clone()'
+        miss
+          case and(has-value, call-value, unknown-value, generic)
+            save casted
+              '{value}.downcast_ref::<{spell(result, facts)}\>().unwrap().clone()'
+
+      # a downcast out of the box clones the value at the task's
+      # result type
+      case is-unequal(casted, value)
+        note-clone(result, st, facts)
+
+      # a bare `send back` in a task whose synthesized result is
+      # the boxed dynamic answers the boxed unit
+      flex boxed-unit, ''
+
+      case
+        and
+          not(has-value)
+          or
+            is-equal(result-kind, 'unknown')
+            is-equal(result-kind, 'dynamic')
+
+        save boxed-unit
+          '(std::rc::Rc::new(()) as std::rc::Rc<dyn std::any::Any>)'
+
+      flex answer, casted
+
+      case is-present(boxed-unit)
+        save answer, boxed-unit
+
+      # a value that diverges is a statement of its own
+      case diverges-text(casted)
+        back '{casted};'
+
+      case
+        and
+          is-above(st.guard-depth, 0)
+          is-absent(st.guard-label)
+
+        back 'return std::result::Result::Ok(Some({answer}));'
+
+      case st.current-raising
+        back 'return std::result::Result::Ok({answer});'
+      case or(has-value, is-present(boxed-unit))
+        back 'return {answer};'
+
+      back 'return;'
+
+    miss back ''
+
+task told, mark private
+  take built, like text
+  take facts, like rust-facts
+  like text
+
+  case facts.has-hive-tell
+    back '\{ let told = {built}; hive_tell(HiveEntry \{ host: told.host.clone(), kind: "exception".to_string(), name: told.form.clone(), site: String::new(), base: std::rc::Rc::new(told.clone()) \}); told \}'
+
+  back built
+
+# a declared exception form's struct, boxed into the carrier a
+# caught raise is: its envelope copied out, its props boxed as
+# the `link` and the struct itself as the `base` (decision 085
+# section 3, the one spelling of the box)
+task carrier-of-raised, mark private
+  take rendered, like text
+  take kind, like text
+  take prop-reader, like text
+  like text
+
+  back '\{ let raised = {rendered}; TermException(Box::new(TermRaised \{ host: raised.host.clone(), form: raised.form.clone(), note: raised.note.clone(), code: raised.code.clone(), time: raised.time, mark: raised.mark, link: std::rc::Rc::new(raised.link.clone()), base: std::rc::Rc::new(raised), flow: Vec::new(), kind: {json-text(kind)}, prop_reader: {prop-reader} \})) \}'
+
+# the raised form's identity, `''` for a raise that names no
+# declared form (item term-self-host-001-1942)
+task rust-raise-identity, mark private
+  take node, like statement
+  like text
+
+  sift node
+    case throw
+      back identity
+    miss back ''
+
+task emit-throw
+  take dispatch, like emit-dispatch
+  take node, like statement
+  take st, like rust-state
+  take facts, like rust-facts
+  like text
+
+  sift node
+    case throw
+      take value, name throw-value
+
+      save st.carries, true
+      flex carrier, ''
+      flex form, form-of(throw-value)
+      flex typed-carrier, ''
+
+      sift throw-value
+        case variable
+          take name, name throw-var-name
+
+          case st.typed-caught-carriers.has(throw-var-name)
+            save typed-carrier, st.typed-caught-carriers.get(throw-var-name)
+
+        miss firm idle-carrier, 0
+
+      fork
+        case is-present(typed-carrier)
+          save carrier, '{typed-carrier}.clone()'
+        case
+          or
+            is-equal(form, 'string')
+            is-equal(form, 'template')
+
+          flex text
+            dispatch-emit-expr
+              bind dispatch
+              bind node, throw-value
+              bind st
+              bind facts
+
+          sift quoted-text(text)
+            case some
+              take head
+              save text, head
+            case none
+              flex nothing, 0
+
+          save carrier, told('term_fail({text})', facts)
+        miss
+          # the raised record's fields are cloned into the
+          # carrier
+          note-clone(expression-type(throw-value), st, facts)
+
+          flex exception, false
+          flex exception-form-name, ''
+
+          sift throw-value
+            case record
+              take name, name record-name
+
+              save exception, facts.exception-forms.has(record-name)
+              save exception-form-name, record-name
+
+            miss
+              firm value-form, named-of(expression-type(throw-value))
+              firm value-var, variable-name-of(throw-value)
+
+              case
+                and
+                  is-present(value-form)
+                  facts.exception-forms.has(value-form)
+                  not(and(is-present(value-var), st.caught-names.has(value-var)))
+
+                save exception, true
+                save exception-form-name, value-form
+
+          fork
+            case exception
+              firm prop-reader
+                rust-prop-reader-expr(exception-form-name, facts.record-fields)
+
+              firm raised-carrier
+                carrier-of-raised
+                  bind rendered
+                    dispatch-emit-expr
+                      bind dispatch
+                      bind node, throw-value
+                      bind st
+                      bind facts
+                  bind kind, rust-raise-identity(node)
+                  bind prop-reader
+
+              save carrier, told(raised-carrier, facts)
+            miss
+              save carrier
+                '({dispatch-emit-expr(dispatch, throw-value, st, facts)}).clone()'
+
+      # the raise's own Term frame first (term/hive decision
+      # 001); a raised carrier keeps the flow it has
+      flex raise-site, raise-frames(node)
+
+      case is-present(raise-site)
+        firm sited-carrier, '({carrier}).at({json-text(raise-site)})'
+        save carrier, sited-carrier
+
+      case is-present(st.guard-label)
+        back 'break {st.guard-label} std::result::Result::Err({carrier});'
+
+      case
+        or
+          st.current-raising
+          is-above(st.guard-depth, 0)
+
+        back 'return std::result::Result::Err({carrier});'
+
+      case st.current-async
+        back 'match __term_unhandled_async({carrier}).await \{\};'
+
+      back '__term_unhandled({carrier});'
+
+    miss back ''

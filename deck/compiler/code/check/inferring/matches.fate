@@ -1,0 +1,3226 @@
+# Pattern matching (`sift`) inference, surface index
+# unification, and exhaustiveness checking.
+
+load @fate/base/list
+  find list
+  find get
+  find contains
+  find sort
+
+load @fate/base/maybe
+  find maybe
+
+load @fate/base/ordering
+  find from-texts
+
+load @fate/base/text
+  find starts-with
+
+load @fate/compiler/parser/diagnostic
+  find span
+  find nearest
+
+load @fate/compiler/compile/node
+  find type
+  find expression
+  find statement
+  find number-type
+  find float-type
+  find boolean-type
+  find string-type
+  find unknown-type
+  find is-error-type
+  find expression-span
+  find match-case
+  find exception-arm
+  find catch-clause
+
+load @fate/compiler/compile/type-text
+  find show-type
+
+load @fate/compiler/check/scheme
+  find scheme
+  find env-undo-entry
+  find scoped-env-set
+  find restore-env-undo
+
+load @fate/compiler/check/arm
+  find arm-locals-mapped
+  find positional-bind-index
+
+load @fate/compiler/check/substitution
+  find effective-value-args
+
+load @fate/compiler/check/type/relations
+  find canonical-value-index-key
+  find substitute-value-expression
+  find substitute-type-value-args
+
+load ./state
+  find infer-state
+  find push-local-key
+  find restore-local-keys
+  find resolve-held
+  find unfold-held
+  find expect
+  find seed-given-type
+  find exception-shared
+  find assigns-name
+
+load ./support
+  find say-hinted
+  find generics-of
+  find surface-index-equation
+  find surface-index-unification
+  find say
+  find infer-dispatch
+  find narrow-path-key
+  find copy-type-hash
+  find plain-scheme
+  find dispatch-check-body
+  find caught-identity-of
+  find copy-text-hash
+  find param-at
+  find is-module-binding
+  find dispatch-infer-expression
+  find dispatch-check-body-at
+  find path-root-name
+  find assigns-path
+  find is-uninhabited-empty-form
+  find intersect-narrowing
+
+task is-void-result, mark private
+  take st, like infer-state
+  take given, like type
+  like boolean
+
+  flex held, resolve-held(st, given)
+
+  sift held
+    case unit
+      back true
+    miss back false
+
+# ---- a match (part 5) ----
+# an arm's `link` names, copied, so nothing writes an empty list
+# into the arm (traps T003)
+task binds-of, mark private
+  take arm, like match-case
+  like list text
+
+  flex out, make list
+
+  walk arm.binds
+    take one
+
+    out.push(one)
+
+  back out
+
+task bind-fields-of, mark private
+  take arm, like match-case
+  like list text
+
+  flex out, make list
+
+  walk arm.bind-fields
+    take one
+
+    out.push(one)
+
+  back out
+
+task bind-spans-of, mark private
+  take arm, like match-case
+  like list span
+
+  flex out, make list
+
+  walk arm.bind-spans
+    take one
+
+    out.push(one)
+
+  back out
+
+# emit `unknown-arm-field` for one invalid `link` inside a
+# `sift` arm
+task report-unknown-arm-field, mark private
+  take st, like infer-state
+  take label, like text
+  take field-name, like text
+  take field-names, like list text
+  take where, like span
+
+  flex hint
+    'To bind a declared field under a different local name, write `take <field>, name <local>`.'
+
+  case is-equal(field-names.length, 0)
+    say-hinted st
+      make unknown-arm-field
+      where
+      '"take {field-name}" under "case {label}" binds nothing: the variant declares no fields'
+      hint
+
+    back
+
+  flex listed, field-names.join(', ')
+  flex suggestion, nearest(field-name, field-names)
+
+  fork
+    case is-present(suggestion)
+      say-hinted st
+        make unknown-arm-field
+        where
+        '"take {field-name}" under "case {label}" does not match any declared field ({listed}): did you mean `{suggestion}`?'
+        hint
+    miss
+      say-hinted st
+        make unknown-arm-field
+        where
+        '"take {field-name}" under "case {label}" does not match any declared field ({listed})'
+        hint
+
+# emit `unknown-arm-field` when positional
+# `case <variant> <bindings>` writes more bindings than the
+# variant has declared fields
+task report-excess-positional-arm-binding, mark private
+  take st, like infer-state
+  take label, like text
+  take local-name, like text
+  take position, like number
+  take field-names, like list text
+  take where, like span
+
+  flex hint
+    'Write at most one positional binding per declared field in declaration order.'
+
+  case is-equal(field-names.length, 0)
+    say-hinted st
+      make unknown-arm-field
+      where
+      'positional binding "{local-name}" under "case {label}" binds nothing: the variant declares no fields'
+      hint
+
+    back
+
+  flex listed, field-names.join(', ')
+  flex slot, add(position, 1)
+
+  say-hinted st
+    make unknown-arm-field
+    where
+    'positional binding "{local-name}" under "case {label}" has no field at position {slot}: the variant declares {field-names.length} ({listed})'
+    hint
+
+# validate every `take` and positional binding in a `sift` arm
+# strictly against declared field names, normalizing positional
+# markers (`#0`, `#1`, ...) onto the matched variant's declared
+# fields in declaration order:
+#
+# - positional `case <variant> b0, b1`: maps to declared fields by declaration order and rejects excess bindings
+# - single-field variants allow unambiguous `take <local>` shorthand (and `take <field>, name <local>`)
+# - multi-field and zero-field variants require every `take` to name a declared field (or `take <field>, name <local>`)
+task check-arm-link-fields, mark private
+  take st, like infer-state
+  take label, like text
+  take field-names, like list text
+  take branch, like match-case
+  take fallback-span, like span
+  like maybe list(text)
+
+  flex binds, binds-of(branch)
+
+  case is-equal(binds.length, 0)
+    back make none
+
+  flex bind-fields, bind-fields-of(branch)
+  flex bind-spans, bind-spans-of(branch)
+  flex resolved-fields, make list
+  flex resolved-any, false
+
+  flex single-field-shorthand
+    and
+      is-equal(field-names.length, 1)
+      is-equal(binds.length, 1)
+
+  flex index, 0
+
+  walk binds
+    take local-name
+
+    flex field-name, local-name
+
+    case is-below(index, bind-fields.length)
+      flex given-field, get(bind-fields, index)
+
+      case is-present(given-field)
+        save field-name, given-field
+
+    flex link-span, fallback-span
+
+    case is-below(index, bind-spans.length)
+      save link-span, get(bind-spans, index)
+
+    firm positional, positional-bind-index(field-name)
+
+    fork
+      case is-minimum(positional, 0)
+        fork
+          case is-below(positional, field-names.length)
+            firm declared-field, get(field-names, positional)
+
+            resolved-fields.push(declared-field)
+
+            save resolved-any, true
+          miss
+            resolved-fields.push(field-name)
+
+            report-excess-positional-arm-binding st
+              label
+              local-name
+              positional
+              field-names
+              link-span
+      miss
+        resolved-fields.push(field-name)
+
+        fork
+          case single-field-shorthand
+            firm sole-field, get(field-names, 0)
+            firm explicit-alias, is-unequal(field-name, local-name)
+
+            case
+              and
+                explicit-alias
+                is-unequal(field-name, sole-field)
+
+              report-unknown-arm-field
+                bind st
+                bind label
+                bind field-name
+                bind field-names
+                bind where, link-span
+          miss
+            case not(contains(field-names, field-name))
+              report-unknown-arm-field
+                bind st
+                bind label
+                bind field-name
+                bind field-names
+                bind where, link-span
+
+    save index, add(index, 1)
+
+  case resolved-any
+    back make some, resolved-fields
+
+  back make none
+
+# whether a name is one of the four primitive type tests an arm
+# over an `unknown` names by its label
+task primitive-arm, mark private
+  take label, like text
+  like maybe, like type
+
+  case is-equal(label, 'number')
+    back make some, number-type()
+  case is-equal(label, 'float')
+    back make some, float-type()
+  case is-equal(label, 'text')
+    back make some, string-type()
+  case is-equal(label, 'boolean')
+    back make some, boolean-type()
+
+  back make none
+
+# why a value of this type cannot be told apart inside an
+# `unknown` on every backend, `''` when it can
+task untestable, mark private
+  take st, like infer-state
+  take given, like type
+  like text
+
+  flex held, resolve-held(st, given)
+
+  sift held
+    case number
+      back ''
+    case float
+      back ''
+    case boolean
+      back ''
+    case string
+      back ''
+    case unknown
+      back ''
+    case array
+      take held-element
+      back untestable(st, held-element)
+
+    case map
+      take key, name held-key
+      take value, name held-value
+
+      flex key, resolve-held(st, held-key)
+
+      sift key
+        case string
+          back untestable(st, held-value)
+        case number
+          back untestable(st, held-value)
+        miss back 'a hash keyed by anything but text or a number'
+
+    case named
+      take name, name held-name
+      take args, name held-args
+
+      case not(st.records.has(held-name))
+        back '"{held-name}", which is no form'
+
+      # a form with cases is told apart like a form of fields
+      # (seam decision 003); its type parameters and a second
+      # declaration still refuse it
+      case
+        or
+          is-above(generics-of(st, held-name).length, 0)
+          is-above(held-args.length, 0)
+
+        back '"{held-name}", a form with type parameters'
+
+      case st.declared-twice.has(held-name)
+        case is-above(st.declared-twice.get(held-name), 1)
+          back '"{held-name}", a form declared twice'
+
+      back ''
+
+    miss back '"{show-type(held)}"'
+
+# the props record an exception form adds, `''` for none or a
+# name that is no exception
+task props-of, mark private
+  take st, like infer-state
+  take label, like text
+  like text
+
+  case st.exception-props.has(label)
+    back st.exception-props.get(label)
+
+  back ''
+
+# the field names of an exception arm's own props, in their
+# order
+task props-fields, mark private
+  take st, like infer-state
+  take label, like text
+  like list text
+
+  flex out, make list
+  flex props, props-of(st, label)
+
+  case and(is-present(props), st.records.has(props))
+    flex props-table, st.records.get(props)
+
+    walk props-table.keys()
+      take field
+
+      out.push(field)
+
+  back out
+
+# whether variable `target-name` occurs free anywhere inside
+# surface expression `node`
+task surface-index-contains-variable
+  take node, like expression
+  take target-name, like text
+  like boolean
+  mark private
+  # roam-reason: walks nested surface index expression trees
+  # recursively
+  mark roam
+
+  sift node
+    case variable
+      take name, name variable-name
+      back is-equal(variable-name, target-name)
+    case unary
+      take operand, name unary-operand
+      back surface-index-contains-variable(unary-operand, target-name)
+
+    case binary
+      take left, name binary-left
+      take right, name binary-right
+
+      back
+        or
+          surface-index-contains-variable(binary-left, target-name)
+          surface-index-contains-variable(binary-right, target-name)
+
+    case call
+      take callee, name call-callee
+      take args, name call-arguments
+
+      case surface-index-contains-variable(call-callee, target-name)
+        back true
+
+      walk call-arguments
+        take argument-item
+
+        case surface-index-contains-variable(argument-item, target-name)
+          back true
+
+      back false
+
+    case record
+      take fields, name record-fields
+      take positional, name record-positional
+
+      walk record-fields
+        take field-item
+
+        case surface-index-contains-variable(field-item.value, target-name)
+          back true
+
+      walk record-positional
+        take position-item
+
+        case surface-index-contains-variable(position-item, target-name)
+          back true
+
+      back false
+
+    miss back false
+
+# whether any unmapped `#ctor:` placeholder variable remains in
+# `node`
+task surface-index-has-constructor-placeholder
+  take node, like expression
+  like boolean
+  mark private
+  # roam-reason: walks nested surface index expression trees
+  # recursively
+  mark roam
+
+  sift node
+    case variable
+      take name, name variable-name
+      back starts-with(variable-name, '#ctor:')
+    case unary
+      take operand, name unary-operand
+      back surface-index-has-constructor-placeholder(unary-operand)
+
+    case binary
+      take left, name binary-left
+      take right, name binary-right
+
+      back
+        or
+          surface-index-has-constructor-placeholder(binary-left)
+          surface-index-has-constructor-placeholder(binary-right)
+
+    case call
+      take callee, name call-callee
+      take args, name call-arguments
+
+      case surface-index-has-constructor-placeholder(call-callee)
+        back true
+
+      walk call-arguments
+        take argument-item
+
+        case surface-index-has-constructor-placeholder(argument-item)
+          back true
+
+      back false
+
+    case record
+      take fields, name record-fields
+      take positional, name record-positional
+
+      walk record-fields
+        take field-item
+
+        case surface-index-has-constructor-placeholder(field-item.value)
+          back true
+
+      walk record-positional
+        take position-item
+
+        case surface-index-has-constructor-placeholder(position-item)
+          back true
+
+      back false
+
+    miss back false
+
+# whether `target-name` occurs strictly underneath a constructor
+# spine in `node` (acyclic inductive well-foundedness:
+# `x == succ(x)` is impossible)
+task surface-index-occurs-under-constructor
+  take st, like infer-state
+  take target-name, like text
+  take node, like expression
+  take under-constructor, like boolean
+  take depth, like number
+  like boolean
+  mark private
+  # roam-reason: bounded by explicit depth counter across nested
+  # substitution indirections
+  mark roam
+
+  case is-maximum(depth, 0)
+    back false
+
+  sift node
+    case variable
+      take name, name variable-name
+
+      back
+        and
+          under-constructor
+          is-equal(variable-name, target-name)
+
+    case record
+      take name, name record-name
+      take fields, name record-fields
+      take positional, name record-positional
+
+      case
+        or
+          st.variant-enum.has(record-name)
+          st.records.has(record-name)
+
+        walk record-fields
+          take field-item
+
+          case
+            surface-index-occurs-under-constructor st
+              target-name
+              field-item.value
+              true
+              subtract(depth, 1)
+
+            back true
+
+        walk record-positional
+          take position-item
+
+          case
+            surface-index-occurs-under-constructor st
+              target-name
+              position-item
+              true
+              subtract(depth, 1)
+
+            back true
+
+      back false
+
+    miss back false
+
+# whether `node` has a rigid concrete literal or known
+# constructor head
+task is-surface-concrete-head, mark private
+  take st, like infer-state
+  take node, like expression
+  like boolean
+
+  sift node
+    case integer
+      back true
+    case boolean
+      back true
+    case string
+      back true
+    case unit
+      back true
+
+    case record
+      take name, name record-name
+
+      back
+        or
+          st.variant-enum.has(record-name)
+          st.records.has(record-name)
+
+    miss back false
+
+# apply one variable substitution `target -> replacement` across
+# remaining worklist equations and all previously solved
+# substitutions
+task apply-surface-index-binding, mark private
+  take worklist, like list surface-index-equation
+  take start-index, like number
+  take solved, like hash text, expression
+  take target, like text
+  take replacement, like expression
+
+  flex single, like hash text, expression
+    make hash
+
+  save single.{target}, replacement
+  flex index, start-index
+
+  walk case, is-below(index, worklist.length)
+    firm current, get(worklist, index)
+
+    firm updated
+      make surface-index-equation
+        bind left, substitute-value-expression(current.left, single)
+        bind right, substitute-value-expression(current.right, single)
+
+    save worklist.{index}, updated
+    save index, add(index, 1)
+
+  flex solved-keys, make list
+
+  walk solved.keys()
+    take solved-key
+
+    solved-keys.push(solved-key)
+
+  walk solved-keys
+    take solved-key
+
+    save solved.{solved-key}
+      substitute-value-expression(solved.get(solved-key), single)
+
+  save solved.{target}, replacement
+
+# first-order unification over surface dependent value indices:
+# detects constructor disjointness, nested constructor
+# conflicts, cross-index contradictions (`eq-refl(w, w)` against
+# `nateq[zero, succ(k)]`), and occurs cycles (`x == succ(x)`),
+# while computing outer-variable refinements for arms
+task unify-surface-index-equations, mark private
+  take st, like infer-state
+  take initial, like list surface-index-equation
+  like surface-index-unification
+
+  flex worklist, make list
+
+  walk initial
+    take equation
+
+    worklist.push(equation)
+
+  flex solved, like hash text, expression
+    make hash
+
+  flex cursor, 0
+  flex steps, 0
+
+  walk case
+    and
+      is-below(cursor, worklist.length)
+      is-below(steps, 256)
+
+    firm current, get(worklist, cursor)
+    save cursor, add(cursor, 1)
+    save steps, add(steps, 1)
+    firm left, current.left
+    firm right, current.right
+
+    # 1. Deletion on canonically equal index terms
+    case
+      is-equal canonical-value-index-key(left)
+        canonical-value-index-key(right)
+
+      turn next
+
+    # 2. Variable-variable equation: prefer solving outer variables in terms of `#ctor:` variables
+    flex left-variable-name, ''
+    flex right-variable-name, ''
+
+    sift left
+      case variable
+        take name, name found-left-variable
+        save left-variable-name, found-left-variable
+      miss flex not-left-variable, 0
+
+    sift right
+      case variable
+        take name, name found-right-variable
+        save right-variable-name, found-right-variable
+      miss flex not-right-variable, 0
+
+    case
+      and
+        is-present(left-variable-name)
+        is-present(right-variable-name)
+
+      case is-equal(left-variable-name, right-variable-name)
+        turn next
+
+      firm left-is-constructor, starts-with(left-variable-name, '#ctor:')
+      firm right-is-constructor, starts-with(right-variable-name, '#ctor:')
+
+      fork
+        case
+          and
+            left-is-constructor
+            not(right-is-constructor)
+
+          apply-surface-index-binding
+            bind worklist
+            bind start-index, cursor
+            bind solved
+            bind target, right-variable-name
+            bind replacement, left
+        miss
+          apply-surface-index-binding
+            bind worklist
+            bind start-index, cursor
+            bind solved
+            bind target, left-variable-name
+            bind replacement, right
+
+      turn next
+
+    # 3. Left variable vs non-variable
+    case is-present(left-variable-name)
+      firm condition-value-28
+        surface-index-occurs-under-constructor
+          bind st
+          bind target-name, left-variable-name
+          bind node, right
+          bind under-constructor, false
+          bind depth, 64
+
+      case condition-value-28
+        back
+          make surface-index-unification
+            bind compatible, false
+            bind substitutions, solved
+
+      case not(surface-index-contains-variable(right, left-variable-name))
+        apply-surface-index-binding
+          bind worklist
+          bind start-index, cursor
+          bind solved
+          bind target, left-variable-name
+          bind replacement, right
+
+      turn next
+
+    # 4. Right variable vs non-variable
+    case is-present(right-variable-name)
+      firm condition-value-29
+        surface-index-occurs-under-constructor
+          bind st
+          bind target-name, right-variable-name
+          bind node, left
+          bind under-constructor, false
+          bind depth, 64
+
+      case condition-value-29
+        back
+          make surface-index-unification
+            bind compatible, false
+            bind substitutions, solved
+
+      case not(surface-index-contains-variable(left, right-variable-name))
+        apply-surface-index-binding
+          bind worklist
+          bind start-index, cursor
+          bind solved
+          bind target, right-variable-name
+          bind replacement, left
+
+      turn next
+
+    # 5. Constructor and literal disjointness & injectivity decomposition
+    sift left
+      case record
+        take name, name left-name
+        take fields, name left-fields
+        take positional, name left-positional
+
+        sift right
+          case record
+            take name, name right-name
+            take fields, name right-fields
+            take positional, name right-positional
+
+            case
+              and
+                or
+                  st.variant-enum.has(left-name)
+                  st.records.has(left-name)
+                or
+                  st.variant-enum.has(right-name)
+                  st.records.has(right-name)
+
+              case is-unequal(left-name, right-name)
+                back
+                  make surface-index-unification
+                    bind compatible, false
+                    bind substitutions, solved
+
+              flex left-positional-list, make list
+
+              walk left-positional
+                take item
+
+                left-positional-list.push(item)
+
+              flex right-positional-list, make list
+
+              walk right-positional
+                take item
+
+                right-positional-list.push(item)
+
+              case
+                and
+                  is-above(left-positional-list.length, 0)
+                  is-equal(left-positional-list.length, right-positional-list.length)
+
+                flex position-index, 0
+
+                walk case, is-below(position-index, left-positional-list.length)
+                  worklist.push
+                    make surface-index-equation
+                      bind left, get(left-positional-list, position-index)
+                      bind right, get(right-positional-list, position-index)
+
+                  save position-index, add(position-index, 1)
+
+              case
+                and
+                  is-above(left-fields.length, 0)
+                  is-above(right-fields.length, 0)
+
+                walk left-fields
+                  take left-field
+
+                  walk right-fields
+                    take right-field
+
+                    case is-equal(left-field.name, right-field.name)
+                      worklist.push
+                        make surface-index-equation
+                          bind left, left-field.value
+                          bind right, right-field.value
+
+              case
+                and
+                  is-above(left-fields.length, 0)
+                  is-equal(right-fields.length, 0)
+                  is-equal(left-fields.length, right-positional-list.length)
+
+                flex field-index, 0
+
+                walk left-fields
+                  take left-field
+
+                  worklist.push
+                    make surface-index-equation
+                      bind left, left-field.value
+                      bind right, get(right-positional-list, field-index)
+
+                  save field-index, add(field-index, 1)
+
+              case
+                and
+                  is-equal(left-fields.length, 0)
+                  is-above(right-fields.length, 0)
+                  is-equal(left-positional-list.length, right-fields.length)
+
+                flex field-index, 0
+
+                walk right-fields
+                  take right-field
+
+                  worklist.push
+                    make surface-index-equation
+                      bind left, get(left-positional-list, field-index)
+                      bind right, right-field.value
+
+                  save field-index, add(field-index, 1)
+
+          miss
+            case
+              and
+                is-surface-concrete-head(st, left)
+                is-surface-concrete-head(st, right)
+
+              back
+                make surface-index-unification
+                  bind compatible, false
+                  bind substitutions, solved
+
+      case integer
+        take value, name left-integer
+
+        sift right
+          case integer
+            take value, name right-integer
+
+            case is-unequal(left-integer, right-integer)
+              back
+                make surface-index-unification
+                  bind compatible, false
+                  bind substitutions, solved
+
+          miss
+            case is-surface-concrete-head(st, right)
+              back
+                make surface-index-unification
+                  bind compatible, false
+                  bind substitutions, solved
+
+      case boolean
+        take value, name left-boolean
+
+        sift right
+          case boolean
+            take value, name right-boolean
+
+            case is-unequal(left-boolean, right-boolean)
+              back
+                make surface-index-unification
+                  bind compatible, false
+                  bind substitutions, solved
+
+          miss
+            case is-surface-concrete-head(st, right)
+              back
+                make surface-index-unification
+                  bind compatible, false
+                  bind substitutions, solved
+
+      case string
+        take value, name left-string
+
+        sift right
+          case string
+            take value, name right-string
+
+            case is-unequal(left-string, right-string)
+              back
+                make surface-index-unification
+                  bind compatible, false
+                  bind substitutions, solved
+
+          miss
+            case is-surface-concrete-head(st, right)
+              back
+                make surface-index-unification
+                  bind compatible, false
+                  bind substitutions, solved
+
+      miss flex stuck-index-equation, 0
+
+  back
+    make surface-index-unification
+      bind compatible, true
+      bind substitutions, solved
+
+# extract the effective dependent value indices of a match
+# subject's type
+task surface-subject-value-indices, mark private
+  take st, like infer-state
+  take subject-type, like type
+  like list expression
+
+  flex out, make list
+  firm resolved, unfold-held(st, resolve-held(st, subject-type))
+
+  sift resolved
+    case named
+      take name, name subject-name
+      take value-args, name subject-value-args
+
+      flex raw-values, make list
+
+      walk subject-value-args
+        take value-arg
+
+        raw-values.push(value-arg)
+
+      back
+        effective-value-args
+          bind sub, st.sub
+          bind form-name, subject-name
+          bind raw-values
+
+    miss back out
+
+# build hygienically renamed surface index equations pairing
+# variant output indices (with variant fields renamed to
+# `#ctor:<field>`) against the subject's indices
+task build-variant-index-equations, mark private
+  take st, like infer-state
+  take family, like text
+  take variant, like text
+  take subject-values, like list expression
+  take at, like span
+  like list surface-index-equation
+
+  flex equations, make list
+
+  case is-equal(subject-values.length, 0)
+    back equations
+
+  firm pair-key, '{family}/{variant}'
+
+  case not(st.variant-index-values.has(pair-key))
+    back equations
+
+  firm variant-values, st.variant-index-values.get(pair-key)
+
+  flex constructor-rename, like hash text, expression
+    make hash
+
+  fork
+    case st.case-fields.has(pair-key)
+      walk st.case-fields.get(pair-key).keys()
+        take field-name
+
+        save constructor-rename.{field-name}
+          make expression.variable
+            bind name, '#ctor:{field-name}'
+            bind span, at
+    miss
+      case st.variant-fields.has(variant)
+        walk st.variant-fields.get(variant).keys()
+          take field-name
+
+          save constructor-rename.{field-name}
+            make expression.variable
+              bind name, '#ctor:{field-name}'
+              bind span, at
+
+  flex index, 0
+
+  walk case
+    and
+      is-below(index, subject-values.length)
+      is-below(index, variant-values.length)
+
+    firm instantiated-variant
+      substitute-value-expression get(variant-values, index)
+        constructor-rename
+
+    equations.push
+      make surface-index-equation
+        bind left, instantiated-variant
+        bind right, get(subject-values, index)
+
+    save index, add(index, 1)
+
+  back equations
+
+# the head name of each value index of a family's subject, `''`
+# where an index is no construction
+task subject-heads-of, mark private
+  take subject-type, like type
+  like list text
+
+  flex out, make list
+
+  sift subject-type
+    case named
+      take name, name subject-name
+      take args, name subject-args
+      take value-args, name subject-value-args
+
+      walk subject-value-args
+        take value-arg
+
+        sift value-arg
+          case record
+            take name, name value-arg-name
+            out.push(value-arg-name)
+          miss out.push('')
+
+    miss flex nothing, 0
+
+  back out
+
+# INVERSION: a variant of an indexed family is unreachable
+# whenever its output indices cannot unify with the subject's
+# indices (head mismatch, nested constructor conflict,
+# cross-index contradiction like `eq-refl(w, w)` against
+# `nateq[zero, succ(k)]`, or occurs-check cycle `x == succ(x)`),
+# so impossible variants may be omitted
+task variant-reachable, mark private
+  take st, like infer-state
+  take family, like text
+  take variant, like text
+  take subject-type, like type
+  take subject-heads, like list text
+  take at, like span
+  like boolean
+
+  case st.family-variant-index-head.has(family)
+    flex index-heads, st.family-variant-index-head.get(family)
+
+    case index-heads.has(variant)
+      flex head-at, 0
+
+      walk index-heads.get(variant)
+        take variant-head
+
+        flex subject-head, ''
+
+        case is-below(head-at, subject-heads.length)
+          save subject-head, get(subject-heads, head-at)
+
+        case
+          and
+            is-present(variant-head)
+            is-present(subject-head)
+            is-unequal(variant-head, subject-head)
+
+          back false
+
+        save head-at, add(head-at, 1)
+
+  firm subject-values, surface-subject-value-indices(st, subject-type)
+
+  firm equations
+    build-variant-index-equations
+      bind st
+      bind family
+      bind variant
+      bind subject-values
+      bind at
+
+  case is-above(equations.length, 0)
+    firm outcome, unify-surface-index-equations(st, equations)
+
+    case not(outcome.compatible)
+      back false
+
+  back true
+
+# the file recorded on a span, or empty text when none is
+# carried
+task span-file-text, mark private
+  take at, like span
+  like text
+
+  sift at.file
+    case some
+      take named-file
+      back named-file
+    case none
+      back ''
+
+# whether an expression is the literal `true`
+task is-true-literal, mark private
+  take expr, like expression
+  like boolean
+
+  sift expr
+    case boolean
+      take value, name literal-value
+      back literal-value
+    miss back false
+
+# whether a match's listed case arms unambiguously cover every
+# variant of every matching enum (or boolean)
+task match-exhausts-known-enum, mark private
+  take st, like infer-state
+  take cases, like list match-case
+  like boolean
+
+  case is-equal(cases.length, 0)
+    back false
+
+  flex labels, make list
+
+  walk cases
+    take arm
+
+    sift arm.guard
+      case some
+        take ignored-guard
+        turn next
+      case none
+        labels.push(arm.label)
+
+  case is-equal(labels.length, 0)
+    back false
+
+  case
+    and
+      contains(labels, 'true')
+      contains(labels, 'false')
+
+    back true
+
+  flex first-label, get(labels, 0)
+
+  case not(st.variant-owners.has(first-label))
+    back false
+
+  flex matched-owner, false
+
+  walk st.variant-owners.get(first-label)
+    take owner
+
+    case st.enums.has(owner)
+      flex variants, st.enums.get(owner)
+      flex labels-fit, true
+
+      walk labels
+        take label
+
+        case not(contains(variants, label))
+          save labels-fit, false
+
+      case labels-fit
+        save matched-owner, true
+
+        walk variants
+          take variant
+
+          case not(contains(labels, variant))
+            back false
+
+  back matched-owner
+
+# whether a statement list unconditionally exits (return, throw,
+# exit, or exhaustive branching that exits on all paths)
+task body-leaves-unconditionally, mark private
+  take st, like infer-state
+  take body, like list statement
+  like boolean
+
+  walk body
+    take stmt
+
+    sift stmt
+      case return
+        back true
+      case throw
+        back true
+      case exit
+        back true
+
+      case if
+        take branches, name if-branches
+        take otherwise, name if-otherwise
+
+        sift if-otherwise
+          case some
+            take miss-body
+
+            flex all-leave, body-leaves-unconditionally(st, miss-body)
+
+            walk if-branches
+              take b
+
+              case not(body-leaves-unconditionally(st, b.body))
+                save all-leave, false
+
+            case all-leave
+              back true
+
+          case none
+            flex nothing, 0
+
+      case match
+        take subject, name m-subject
+        take cases, name m-cases
+        take otherwise, name m-otherwise
+
+        flex all-arms-leave, is-above(m-cases.length, 0)
+
+        walk m-cases
+          take m-arm
+
+          case not(body-leaves-unconditionally(st, m-arm.body))
+            save all-arms-leave, false
+
+        sift m-otherwise
+          case some
+            take m-miss
+
+            case
+              and
+                all-arms-leave
+                body-leaves-unconditionally(st, m-miss)
+
+              back true
+
+          case none
+            case
+              and
+                all-arms-leave
+                match-exhausts-known-enum(st, m-cases)
+
+              back true
+
+      miss flex nothing, 0
+
+  back false
+
+# whether a statement list contains any conditional exit (an
+# `if` or `match` that exits on some path while allowing
+# fallthrough on another), even when preceded by `let` bindings
+# or other statements
+task body-has-guarded-exit, mark private
+  take st, like infer-state
+  take statements, like list statement
+  like boolean
+
+  walk statements
+    take one
+
+    sift one
+      case if
+        take branches, name g-branches
+        take otherwise, name g-otherwise
+
+        sift g-otherwise
+          case some
+            take miss-body
+
+            flex any-exits
+              or
+                body-leaves-unconditionally(st, miss-body)
+                body-has-guarded-exit(st, miss-body)
+
+            flex all-leave, body-leaves-unconditionally(st, miss-body)
+
+            walk g-branches
+              take gb
+
+              case
+                or
+                  body-leaves-unconditionally(st, gb.body)
+                  body-has-guarded-exit(st, gb.body)
+
+                save any-exits, true
+
+              case not(body-leaves-unconditionally(st, gb.body))
+                save all-leave, false
+
+            case and(any-exits, not(all-leave))
+              back true
+
+          case none
+            flex prior-may-fallthrough, false
+
+            walk g-branches
+              take gb
+
+              case body-has-guarded-exit(st, gb.body)
+                back true
+
+              fork
+                case body-leaves-unconditionally(st, gb.body)
+                  case
+                    or
+                      not(is-true-literal(gb.cond))
+                      prior-may-fallthrough
+
+                    back true
+                miss
+                  save prior-may-fallthrough, true
+
+      case match
+        take subject, name m-subject
+        take cases, name m-cases
+        take otherwise, name m-otherwise
+
+        flex any-arm-exits, false
+        flex all-arms-leave, true
+
+        walk m-cases
+          take m-arm
+
+          flex arm-has-guard, false
+
+          sift m-arm.guard
+            case some
+              take ignored-guard
+              save arm-has-guard, true
+            case none
+              flex unguarded-arm, 0
+
+          case body-has-guarded-exit(st, m-arm.body)
+            back true
+
+          fork
+            case body-leaves-unconditionally(st, m-arm.body)
+              save any-arm-exits, true
+
+              case arm-has-guard
+                back true
+            miss
+              save all-arms-leave, false
+
+          case arm-has-guard
+            save all-arms-leave, false
+
+        sift m-otherwise
+          case some
+            take m-miss
+
+            case body-has-guarded-exit(st, m-miss)
+              back true
+
+            fork
+              case body-leaves-unconditionally(st, m-miss)
+                save any-arm-exits, true
+              miss
+                save all-arms-leave, false
+
+          case none
+            flex nothing, 0
+
+        case and(any-arm-exits, not(all-arms-leave))
+          back true
+
+      miss flex nothing, 0
+
+  back false
+
+# whether a match arm carries an explicit pattern guard
+# (`case <label>, test <cond>`)
+task arm-has-explicit-guard, mark private
+  take branch, like match-case
+  like boolean
+
+  sift branch.guard
+    case some
+      take ignored-guard
+      back true
+    case none
+      back false
+
+# whether a match arm is conditionally guarded (can fall through
+# without unconditionally exiting, because of a fallible guard
+# after zero or more statements)
+task is-guarded-arm, mark private
+  take st, like infer-state
+  take branch, like match-case
+  like boolean
+
+  case arm-has-explicit-guard(branch)
+    back true
+  case is-equal(branch.body.length, 0)
+    back false
+  case body-leaves-unconditionally(st, branch.body)
+    back false
+
+  back body-has-guarded-exit(st, branch.body)
+
+# whether a statement block contains any value-returning
+# `back <expr>` (as opposed to bare void `back` or purely
+# imperative statements)
+task body-returns-value, mark private
+  take statements, like list statement
+  like boolean
+
+  walk statements
+    take one
+
+    sift one
+      case return
+        sift value
+          case some
+            back true
+          case none
+            flex nothing, 0
+
+      case if
+        take branches, name if-branches
+        take otherwise, name if-otherwise
+
+        walk if-branches
+          take br
+
+          case body-returns-value(br.body)
+            back true
+
+        sift if-otherwise
+          case some
+            take miss-body
+
+            case body-returns-value(miss-body)
+              back true
+
+          case none
+            flex nothing, 0
+
+      case match
+        take subject, name m-subject
+        take cases, name m-cases
+        take otherwise, name m-otherwise
+
+        walk m-cases
+          take m-arm
+
+          case body-returns-value(m-arm.body)
+            back true
+
+        sift m-otherwise
+          case some
+            take m-miss
+
+            case body-returns-value(m-miss)
+              back true
+
+          case none
+            flex nothing, 0
+
+      case while
+        case body-returns-value(body)
+          back true
+      case for-each
+        case body-returns-value(body)
+          back true
+
+      case guard
+        case body-returns-value(body)
+          back true
+
+        walk catches
+          take catch-clause
+
+          case body-returns-value(catch-clause.body)
+            back true
+
+        sift finally
+          case some
+            take finally-body
+
+            case body-returns-value(finally-body)
+              back true
+
+          case none
+            flex nothing, 0
+
+      miss flex nothing, 0
+
+  back false
+
+task match-returns-value, mark private
+  take cases, like list match-case
+  like boolean
+
+  walk cases
+    take branch
+
+    case body-returns-value(branch.body)
+      back true
+
+  back false
+
+task is-unresolved-result-var, mark private
+  take st, like infer-state
+  take given, like type
+  like boolean
+
+  sift resolve-held(st, given)
+    case variable
+      back true
+    miss back false
+
+# A `sift` OVER A FORM WITH CASES: every arm names one of its
+# cases, and without a `miss` they cover every case the subject
+# can be (an indexed family's impossible ones left out);
+# duplicate arms are refused, guarded arms do not
+# unconditionally exhaust their variant, and a `miss` that
+# answers one case or none says less than listing it would.
+# Answers whether the arms close the match (every case
+# unconditionally covered, no `miss`)
+task enum-closes, mark private
+  take st, like infer-state
+  take enum-name, like text
+  take subject-type, like type
+  take cases, like list match-case
+  take has-otherwise, like boolean
+  take guard-strict, like boolean
+  take at, like span
+  like boolean
+
+  flex variants, st.enums.get(enum-name)
+  flex unconditional-seen, make list
+  flex covered, make list
+  flex guarded-labels, make list
+  flex any-guarded-arm, false
+
+  walk cases
+    take branch
+
+    flex lit-kind, arm-literal-kind(branch.type)
+
+    case is-present(lit-kind)
+      say-hinted st
+        make type-mismatch
+        at
+        'cannot match literal `{branch.label}` against "{enum-name}"'
+        'write a variant name of "{enum-name}"'
+
+      turn next
+
+    fork
+      case not(contains(variants, branch.label))
+        say st
+          make unknown-name
+          at
+          '"{branch.label}" is not a variant of "{enum-name}"'
+      miss
+        fork
+          case contains(unconditional-seen, branch.label)
+            say-hinted st
+              make unexpected-node
+              at
+              'duplicate `case {branch.label}` arm in match on "{enum-name}": "{branch.label}" is already handled by an earlier arm'
+              'remove the duplicate `case {branch.label}` arm'
+          miss
+            flex explicit-guard, arm-has-explicit-guard(branch)
+            flex branch-guarded, is-guarded-arm(st, branch)
+
+            fork
+              case branch-guarded
+                save any-guarded-arm, true
+
+                guarded-labels.push(branch.label)
+              miss
+                unconditional-seen.push(branch.label)
+                covered.push(branch.label)
+
+            case
+              and
+                not(guard-strict)
+                branch-guarded
+                not(explicit-guard)
+
+              covered.push(branch.label)
+
+  case not(has-otherwise)
+    flex subject-heads, subject-heads-of(subject-type)
+    flex missing, make list
+    flex missing-from-guard, false
+
+    walk variants
+      take variant
+
+      case
+        and
+          not(contains(covered, variant))
+          variant-reachable
+            bind st
+            bind family, enum-name
+            bind variant
+            bind subject-type
+            bind subject-heads
+            bind at
+
+        missing.push(variant)
+
+        case contains(guarded-labels, variant)
+          save missing-from-guard, true
+
+    case is-above(missing.length, 0)
+      flex missing-listed, missing.join(', ')
+
+      fork
+        case missing-from-guard
+          say st
+            make non-exhaustive
+            at
+            'match on "{enum-name}" does not unconditionally cover: {missing-listed} (guarded arm may not match)'
+        miss
+          say st
+            make non-exhaustive
+            at
+            'match on "{enum-name}" does not cover: {missing-listed}'
+
+      back false
+
+    back not(any-guarded-arm)
+
+  flex rest, make list
+
+  walk variants
+    take variant
+
+    case not(contains(covered, variant))
+      rest.push variant
+
+  case is-equal(rest.length, 0)
+    say-hinted st
+      make thin-catch-all
+      at
+      'this `miss` arm answers no case of "{enum-name}": every case is listed above it'
+      'remove the arm'
+
+  case is-equal(rest.length, 1)
+    flex only, get(rest, 0)
+
+    case not(contains(guarded-labels, only))
+      say-hinted st
+        make thin-catch-all
+        at
+        'this `miss` arm answers one case of "{enum-name}", `{only}`'
+        'write it as `case {only}`, so a case added to "{enum-name}" later stops the build rather than going to this arm'
+
+  back false
+
+# scalar literal tag carried on a match arm (`'string'`,
+# `'number'`, `'float'`), or `''` for a word/variant/type arm
+task arm-literal-kind, mark private
+  take given, like maybe, like type
+  like text
+
+  sift given
+    case some
+      take inner
+
+      sift inner
+        case string
+          back 'string'
+        case number
+          back 'number'
+        case float
+          back 'float'
+        miss back ''
+
+    case none
+      back ''
+
+# whether a subject type is a primitive scalar (`text`,
+# `number`, `float`, `boolean`)
+task is-scalar-type, mark private
+  take given, like type
+  like boolean
+
+  sift given
+    case string
+      back true
+    case number
+      back true
+    case float
+      back true
+    case boolean
+      back true
+    miss back false
+
+# A `sift` OVER AN `unknown` OR A `dynamic` (decision
+# term/compiler/012 rule 4, item term-self-host-001-0770): each
+# arm names a type the value is tested for at run time (a
+# primitive, a form, a list or a hash of those), and inside it
+# the subject, or the arm's one `link`, has that type. A form
+# with type parameters, or declared twice, cannot be told apart
+# on TypeScript, and the match needs a `miss`
+# (test/compile/unknown-narrow.ts,
+# test/compile/dynamic-narrow.tree). `loose` names the subject's
+# word for the refusals, `an unknown` or `a dynamic`
+task check-unknown-match, mark private
+  take dispatch, like infer-dispatch
+  take st, like infer-state
+  take node, like statement
+  take env, like hash text, scheme
+  take result, like type
+  take loose, like text
+  like statement
+
+  sift node
+    case match
+      take subject, name match-subject
+      take cases, name match-cases
+      take otherwise, name match-otherwise
+      take span, name match-span
+
+      flex outside, make list
+      flex cases-out, make list
+
+      walk match-cases
+        take branch
+
+        flex label, branch.label
+        flex lit-kind, arm-literal-kind(branch.type)
+
+        case is-present(lit-kind)
+          outside.push('literal "{label}"')
+          cases-out.push(branch)
+
+          turn next
+
+        flex has-type, false
+        flex written, make none
+
+        sift branch.type
+          case some
+            take written-type
+
+            save has-type, true
+            save written, make some, written-type
+
+          case none
+            flex nothing, 0
+
+        flex is-primitive, false
+
+        sift primitive-arm(label)
+          case some
+            save is-primitive, true
+          case none
+            flex nothing, 0
+
+        flex is-collection
+          or
+            is-equal(label, 'list')
+            is-equal(label, 'hash')
+
+        fork
+          case and(is-primitive, not(has-type))
+            flex nothing, 0
+          miss
+            fork
+              case and(is-collection, not(has-type))
+                flex also, ''
+
+                case is-equal(label, 'hash')
+                  save also, ' / `like number`'
+
+                outside.push '"{label}" says what it holds, with a `like` line under the arm (`case {label}` / `like text`{also})'
+              miss
+                flex to-seed
+                  make type.named
+                    bind name, label
+
+                sift written
+                  case some
+                    take written-now
+                    save to-seed, written-now
+                  case none
+                    flex nothing, 0
+
+                flex no-generics, make hash
+
+                firm seeded-given
+                  seed-given-type
+                    bind st
+                    bind given, to-seed
+                    bind generics, no-generics
+
+                flex seeded, resolve-held(st, seeded-given)
+                flex why, untestable(st, seeded)
+
+                fork
+                  case is-present(why)
+                    outside.push(why)
+                  miss
+                    save branch.type, make some, seeded
+
+        cases-out.push(branch)
+
+      case is-above(outside.length, 0)
+        flex outside-listed, outside.join(', ')
+
+        say-hinted st
+          make type-mismatch
+          match-span
+          'a sift over {loose} tests what type its value is, and {outside-listed} is not one every backend can tell apart: number, float, text, boolean, a form of fields, a form with cases, or a list or hash of those'
+          'give the value a form with a case per kind it can be, and sift that'
+
+      sift match-otherwise
+        case none
+          say-hinted st
+            make non-exhaustive
+            match-span
+            'a sift over {loose} needs a `miss`: the value can be any type, and an arm per type cannot cover them all'
+            'add a `miss` arm for every other value'
+
+        case some
+          flex nothing, 0
+
+      save node.type-arms, true
+      flex subject-name, ''
+
+      sift match-subject
+        case variable
+          take name, name match-subject-name
+          save subject-name, match-subject-name
+        miss flex nothing, 0
+
+      firm subject-path, narrow-path-key(match-subject)
+      flex checked, make list
+
+      walk cases-out
+        take branch
+
+        flex arm-undo, like list env-undo-entry
+          make list
+
+        flex arm-type, unknown-type()
+
+        sift primitive-arm(branch.label)
+          case some
+            take primitive-type
+            save arm-type, primitive-type
+          case none
+            flex nothing, 0
+
+        sift branch.type
+          case some
+            take tested-type
+            save arm-type, tested-type
+          case none
+            flex nothing, 0
+
+        flex bound-name, ''
+
+        walk binds-of(branch)
+          take one
+
+          case is-absent(bound-name)
+            save bound-name, one
+
+        firm arm-local-mark, st.local-keys.length
+        firm saved-type-narrowing, copy-type-hash(st.type-narrowing)
+
+        fork
+          case is-present(bound-name)
+            scoped-env-set(env, arm-undo, bound-name, plain-scheme(st, arm-type))
+            push-local-key(st, bound-name)
+          case is-present(subject-name)
+            scoped-env-set(env, arm-undo, subject-name, plain-scheme(st, arm-type))
+            push-local-key(st, subject-name)
+          case is-present(subject-path)
+            save st.type-narrowing.{subject-path}, arm-type
+
+        save branch.body
+          dispatch-check-body
+            bind dispatch
+            bind st
+            bind body, branch.body
+            bind env
+            bind result
+
+        save st.type-narrowing, saved-type-narrowing
+
+        restore-env-undo(env, arm-undo)
+        restore-local-keys(st, arm-local-mark)
+        checked.push(branch)
+
+      save node.cases, checked
+
+      sift match-otherwise
+        case some
+          take otherwise-body
+
+          flex otherwise-checked
+            dispatch-check-body
+              bind dispatch
+              bind st
+              bind body, otherwise-body
+              bind env
+              bind result
+
+          save node.otherwise, make some, otherwise-checked
+
+        case none
+          flex nothing, 0
+
+      back node
+
+    miss back node
+
+# A `sift` OVER A CAUGHT EXCEPTION: the labels are exception
+# forms, each arm binds the shared fields and the form's own
+# props, and the arms must cover what the guarded body can
+# raise, or carry a `miss`. An arm may name an exception the
+# build never declares (`failure`), and a build may hold no
+# exception form at all: it still matches by `form`, with the
+# shared fields alone (item term-self-host-001-0315)
+task check-exception-match, mark private
+  take dispatch, like infer-dispatch
+  take st, like infer-state
+  take node, like statement
+  take env, like hash text, scheme
+  take result, like type
+  like statement
+
+  sift node
+    case match
+      take subject, name match-subject
+      take cases, name match-cases
+      take otherwise, name match-otherwise
+      take span, name match-span
+
+      flex arms, make list
+
+      walk match-cases
+        take branch
+
+        flex made-arm
+          make exception-arm
+            bind label, branch.label
+            bind shared, exception-shared()
+            bind link, props-fields(st, branch.label)
+            bind identity, caught-identity-of(st, branch.label)
+
+        arms.push(made-arm)
+
+      save node.exception-arms, arms
+      flex caught-name, ''
+
+      sift match-subject
+        case variable
+          take name, name match-subject-name
+          save caught-name, match-subject-name
+        miss flex nothing, 0
+
+      flex has-caught
+        and
+          is-present(caught-name)
+          st.caught-raises.has(caught-name)
+
+      flex caught, make list
+
+      case has-caught
+        save caught, st.caught-raises.get(caught-name)
+
+      sift match-otherwise
+        case none
+          case has-caught
+            flex covered, make list
+
+            walk match-cases
+              take branch
+
+              covered.push(branch.label)
+
+            flex missing, make list
+
+            walk caught
+              take raised
+
+              case
+                and
+                  not(contains(covered, raised))
+                  is-unequal(raised, 'exception')
+
+                missing.push(raised)
+
+            case is-above(missing.length, 0)
+              flex sorted, sort(missing, from-texts)
+              flex pronoun, 'it'
+
+              case is-above(sorted.length, 1)
+                save pronoun, 'them'
+
+              flex sorted-listed, sorted.join(', ')
+
+              say-hinted st
+                make non-exhaustive
+                match-span
+                'the guarded body can also raise {sorted-listed}, and no case here covers {pronoun}'
+                'add a case for each, or an otherwise'
+
+        case some
+          flex nothing, 0
+
+      case has-caught
+        walk match-cases
+          take branch
+
+          # `failure` is never refused: it is what a foreign
+          # call's throw becomes on every backend
+          case
+            and
+              not(contains(caught, branch.label))
+              is-unequal(branch.label, 'failure')
+
+            say st
+              make unknown-name
+              match-span
+              '"{branch.label}" is not something the guarded body can raise'
+
+      flex checked, make list
+
+      walk match-cases
+        take branch
+
+        flex arm-undo, like list env-undo-entry
+          make list
+
+        flex fields, make hash
+        flex has-exception, st.records.has('exception')
+
+        walk exception-shared()
+          take shared-name
+
+          flex shared-type, string-type()
+
+          case is-equal(shared-name, 'time')
+            save shared-type, number-type()
+
+          case has-exception
+            flex exception-fields, st.records.get('exception')
+
+            case exception-fields.has(shared-name)
+              save shared-type, exception-fields.get(shared-name)
+
+          save fields.{shared-name}, shared-type
+
+        flex props, props-of(st, branch.label)
+        flex has-props, and(is-present(props), st.records.has(props))
+
+        walk props-fields(st, branch.label)
+          take prop-name
+
+          flex prop-type, string-type()
+
+          case has-props
+            flex prop-fields, st.records.get(props)
+
+            case prop-fields.has(prop-name)
+              save prop-type, prop-fields.get(prop-name)
+
+          save fields.{prop-name}, prop-type
+
+        flex field-names, make list
+
+        walk fields.keys()
+          take field-name
+
+          field-names.push(field-name)
+
+        firm checked-value-30
+          check-arm-link-fields
+            bind st
+            bind label, branch.label
+            bind field-names
+            bind branch
+            bind fallback-span, match-span
+
+        sift checked-value-30
+          case some
+            take resolved-bind-fields
+            save branch.bind-fields, resolved-bind-fields
+          case none
+            flex nothing, 0
+
+        firm exc-arm-local-mark, st.local-keys.length
+
+        walk
+          arm-locals-mapped(field-names, binds-of(branch), bind-fields-of(branch))
+          take pair
+
+          flex no-generics, make hash
+
+          scoped-env-set env
+            arm-undo
+            pair.local
+            plain-scheme(st, seed-given-type(st, fields.get(pair.field), no-generics))
+
+          push-local-key(st, pair.local)
+
+        save branch.body
+          dispatch-check-body
+            bind dispatch
+            bind st
+            bind body, branch.body
+            bind env
+            bind result
+
+        restore-env-undo(env, arm-undo)
+        restore-local-keys(st, exc-arm-local-mark)
+        checked.push(branch)
+
+      save node.cases, checked
+
+      sift match-otherwise
+        case some
+          take otherwise-body
+
+          flex otherwise-checked
+            dispatch-check-body
+              bind dispatch
+              bind st
+              bind body, otherwise-body
+              bind env
+              bind result
+
+          save node.otherwise, make some, otherwise-checked
+
+        case none
+          flex nothing, 0
+
+      back node
+
+    miss back node
+
+# the arms of a match checked: inside each, the subject variable
+# is narrowed to the arm's case, and the case's fields are
+# locals typed as the case declares them with the subject's type
+# arguments put for the form's generics
+task checked-arms-with
+  take dispatch, like infer-dispatch
+  take st, like infer-state
+  take subject-type, like type
+  take subject-var, like text
+  take cases, like list match-case
+  take at, like span
+  take env, like hash text, scheme
+  take result, like type
+  take in-tail, like boolean
+  like list match-case
+
+  flex subject-name, ''
+  flex subject-args, make list
+  flex scalar-subject, is-scalar-type(subject-type)
+
+  sift subject-type
+    case named
+      take name, name subject-type-name
+      take args, name subject-type-args
+
+      save subject-name, subject-type-name
+
+      walk subject-type-args
+        take one
+
+        subject-args.push(one)
+
+    miss flex nothing, 0
+
+  flex before-arms, copy-text-hash(st.narrowing)
+  flex survived-arms, copy-text-hash(st.narrowing)
+  flex checked, make list
+
+  walk cases
+    take branch
+
+    flex label, branch.label
+    save st.narrowing, copy-text-hash(before-arms)
+
+    case and(not(scalar-subject), is-present(subject-var))
+      save st.narrowing.{subject-var}, label
+
+    flex case-key, '{subject-name}/{label}'
+
+    flex by-case
+      and
+        is-present(subject-name)
+        st.case-fields.has(case-key)
+
+    flex fields, make none
+
+    fork
+      case scalar-subject
+        flex scalar-binds, binds-of(branch)
+
+        case is-above(scalar-binds.length, 0)
+          say st
+            make type-mismatch
+            at
+            'a `take` under `case {label}` binds nothing: {show-type(subject-type)} values have no fields'
+      miss
+        fork
+          case by-case
+            save fields, make some, st.case-fields.get(case-key)
+          miss
+            fork
+              case st.variant-fields.has(label)
+                save fields, make some, st.variant-fields.get(label)
+              miss
+                # a variantless record matched under its own
+                # name binds its fields as a variant's do
+                case
+                  and
+                    is-equal(subject-name, label)
+                    is-present(subject-name)
+                    st.records.has(label)
+
+                  save fields, make some, st.records.get(label)
+
+    flex arm-undo, like list env-undo-entry
+      make list
+
+    flex branch-result, result
+    flex family-owner, subject-name
+
+    case
+      and
+        is-absent(family-owner)
+        st.variant-enum.has(label)
+
+      save family-owner, st.variant-enum.get(label)
+
+    flex arm-field-to-local, like hash text, expression
+      make hash
+
+    flex constructor-to-local, like hash text, expression
+      make hash
+
+    flex has-field-renames, false
+    flex mapped-locals, make list
+    firm variant-arm-local-mark, st.local-keys.length
+
+    sift fields
+      case some
+        take arm-fields
+
+        flex field-names, make list
+
+        walk arm-fields.keys()
+          take field-name
+
+          field-names.push(field-name)
+
+          firm default-constructor-key, '#ctor:{field-name}'
+
+          save constructor-to-local.{default-constructor-key}
+            make expression.variable
+              bind name, field-name
+              bind span, at
+
+        firm checked-value-31
+          check-arm-link-fields
+            bind st
+            bind label
+            bind field-names
+            bind branch
+            bind fallback-span, at
+
+        sift checked-value-31
+          case some
+            take resolved-bind-fields
+            save branch.bind-fields, resolved-bind-fields
+          case none
+            flex nothing, 0
+
+        flex binds, binds-of(branch)
+        flex bind-fields, bind-fields-of(branch)
+
+        save mapped-locals
+          arm-locals-mapped
+            bind fields, field-names
+            bind binds
+            bind bind-fields
+
+        walk mapped-locals
+          take pair
+
+          firm local-variable
+            make expression.variable
+              bind name, pair.local
+              bind span, at
+
+          firm mapped-field-key, pair.field
+          firm mapped-constructor-key, '#ctor:{mapped-field-key}'
+          save arm-field-to-local.{mapped-field-key}, local-variable
+          save constructor-to-local.{mapped-constructor-key}, local-variable
+
+          case is-unequal(pair.field, pair.local)
+            save has-field-renames, true
+
+      case none
+        flex no-arm-fields, 0
+
+    # Dependent index refinement: unify the subject's value
+    # indices against this variant's output indices, then apply
+    # outer-variable refinements to outer locals in `env`
+    # (recorded on `arm-undo`) and to `branch-result`.
+    flex arm-field-refinements, like hash text, expression
+      make hash
+
+    flex has-arm-field-refinements, false
+
+    case is-present(family-owner)
+      firm subject-values, surface-subject-value-indices(st, subject-type)
+
+      firm index-equations
+        build-variant-index-equations
+          bind st
+          bind family, family-owner
+          bind variant, label
+          bind subject-values
+          bind at
+
+      case is-above(index-equations.length, 0)
+        firm unified-indices, unify-surface-index-equations(st, index-equations)
+
+        case unified-indices.compatible
+          flex outer-refinements, like hash text, expression
+            make hash
+
+          flex has-outer-refinements, false
+
+          walk unified-indices.substitutions.keys()
+            take substitution-key
+
+            firm resolved-right
+              substitute-value-expression
+                unified-indices.substitutions.get(substitution-key)
+                constructor-to-local
+
+            case not(surface-index-has-constructor-placeholder(resolved-right))
+              fork
+                case starts-with(substitution-key, '#ctor:')
+                  case constructor-to-local.has(substitution-key)
+                    sift constructor-to-local.get(substitution-key)
+                      case variable
+                        take name, name local-target
+
+                        case
+                          and
+                            not(surface-index-contains-variable(resolved-right, local-target))
+                            is-unequal(canonical-value-index-key(resolved-right), 'var:{local-target}')
+
+                          save arm-field-refinements.{local-target}, resolved-right
+                          save has-arm-field-refinements, true
+
+                      miss flex non-variable-local, 0
+                miss
+                  case
+                    is-unequal canonical-value-index-key(resolved-right)
+                      'var:{substitution-key}'
+
+                    save outer-refinements.{substitution-key}, resolved-right
+                    save has-outer-refinements, true
+
+          case has-outer-refinements
+            flex inner-keys, make list
+
+            walk env.keys()
+              take inner-key
+
+              inner-keys.push(inner-key)
+
+            walk inner-keys
+              take inner-key
+
+              firm existing-scheme, env.get(inner-key)
+
+              case is-equal(existing-scheme.vars.length, 0)
+                firm refined-local-type
+                  substitute-type-value-args resolve-held(st, existing-scheme.type)
+                    outer-refinements
+
+                flex empty-vars, make list
+
+                scoped-env-set env
+                  arm-undo
+                  inner-key
+                  make scheme
+                    bind vars, empty-vars
+                    bind type, refined-local-type
+                    bind binding, existing-scheme.binding
+
+                push-local-key(st, inner-key)
+
+            save branch-result
+              substitute-type-value-args(resolve-held(st, result), outer-refinements)
+
+    sift fields
+      case some
+        take arm-fields
+
+        flex owner, label
+
+        fork
+          case by-case
+            save owner, subject-name
+          miss
+            case st.variant-enum.has(label)
+              save owner, st.variant-enum.get(label)
+
+        flex params, generics-of(st, owner)
+        flex arg-map, make hash
+        flex param-at, 0
+
+        walk params
+          take param
+
+          case is-below(param-at, subject-args.length)
+            save arg-map.{param}, get(subject-args, param-at)
+
+          save param-at, add(param-at, 1)
+
+        flex arm-local-types, make list
+
+        walk mapped-locals
+          take pair
+
+          flex local, pair.local
+          flex field, pair.field
+
+          # a field named like a variable the task bound hides
+          # it for the whole arm; a module-level name is not
+          # one, nor the match's own subject. An arm that WRITES
+          # that name writes the field, and the write is lost
+          case
+            and
+              env.has(local)
+              is-unequal(local, subject-var)
+
+            firm local-is-module-binding
+              is-module-binding
+                bind st
+                bind env
+                bind name, local
+
+            case not(local-is-module-binding)
+              fork
+                case assigns-name(branch.body, local)
+                  say-hinted st
+                    make type-mismatch
+                    at
+                    '"case {label}" binds its field "{field}" as "{local}", so a `save {local}` in the arm writes the field, not the "{local}" outside it, and is lost when the arm ends'
+                    'rename the outer "{local}", or bind the field under a different local name with `take {field}, name <local>`'
+                miss
+                  say-hinted st
+                    make arm-shadow
+                    at
+                    '"case {label}" binds its field "{field}" as "{local}", which hides the "{local}" already in scope for the whole arm'
+                    'bind the field under a different local name with `take {field}, name <local>`, or rename the outer "{local}"'
+
+          flex seeded-field-type
+            seed-given-type(st, arm-fields.get(field), arg-map)
+
+          case has-field-renames
+            save seeded-field-type
+              substitute-type-value-args(seeded-field-type, arm-field-to-local)
+
+          case has-arm-field-refinements
+            save seeded-field-type
+              substitute-type-value-args(seeded-field-type, arm-field-refinements)
+
+          arm-local-types.push(seeded-field-type)
+
+          # the name IS the field for the whole arm, so a path
+          # off it is the field's own
+          case is-equal(local, subject-var)
+            st.narrowing.remove(subject-var)
+
+        flex arm-local-index, 0
+
+        walk mapped-locals
+          take pair
+
+          scoped-env-set env
+            arm-undo
+            pair.local
+            plain-scheme(st, get(arm-local-types, arm-local-index))
+
+          push-local-key(st, pair.local)
+
+          save arm-local-index, add(arm-local-index, 1)
+
+      case none
+        flex nothing, 0
+
+    sift branch.guard
+      case some
+        take guard-expression
+
+        firm guard-found
+          dispatch-infer-expression
+            bind dispatch
+            bind st
+            bind node, guard-expression
+            bind env
+
+        save branch.guard, make some, guard-found.node
+
+        expect
+          bind st
+          bind actual, guard-found.type
+          bind wanted, boolean-type()
+          bind at, expression-span(guard-found.node)
+          bind what, 'match guard'
+
+      case none
+        flex unguarded-branch, 0
+
+    save branch.body
+      dispatch-check-body-at
+        bind dispatch
+        bind st
+        bind body, branch.body
+        bind env
+        bind result, branch-result
+        bind in-tail
+
+    restore-env-undo(env, arm-undo)
+    restore-local-keys(st, variant-arm-local-mark)
+    checked.push(branch)
+
+    # preserve outer narrowings that survived this arm; drop any
+    # outer narrowing reassigned inside it
+    flex outer-keys, make list
+
+    walk survived-arms.keys()
+      take outer-key
+
+      outer-keys.push(outer-key)
+
+    walk outer-keys
+      take outer-key
+
+      fork
+        case is-equal(outer-key, subject-var)
+          case
+            or
+              assigns-name(branch.body, path-root-name(subject-var))
+              assigns-path(branch.body, subject-var)
+
+            survived-arms.remove(outer-key)
+        miss
+          case
+            or
+              not(st.narrowing.has(outer-key))
+              is-unequal(st.narrowing.get(outer-key), survived-arms.get(outer-key))
+
+            survived-arms.remove(outer-key)
+
+  save st.narrowing, survived-arms
+  back checked
+
+# A `sift`: its subject inferred, then by what the subject is, a
+# type-arm match over an `unknown`, a match over a caught
+# exception, or a match over a form's cases, its arms narrowed
+# to their case
+task check-match-with
+  take dispatch, like infer-dispatch
+  take st, like infer-state
+  take node, like statement
+  take env, like hash text, scheme
+  take result, like type
+  take in-tail, like boolean
+  like statement
+
+  sift node
+    case match
+      take subject, name match-subject
+      take cases, name match-cases
+      take otherwise, name match-otherwise
+      take span, name match-span
+
+      flex subject-found
+        dispatch-infer-expression
+          bind dispatch
+          bind st
+          bind node, match-subject
+          bind env
+
+      flex subject-node, subject-found.node
+      save node.subject, subject-node
+      flex subject-type, resolve-held(st, subject-found.type)
+
+      # a `dynamic` is sifted as an `unknown` is (decision
+      # term/compiler/012 rule 4): its arms test the type, never
+      # a form's case tag, which read `other` for a user on
+      # TypeScript and failed rustc and swiftc (item 0770). A
+      # caught value is no loose value, whatever inference left
+      # it, so its sift stays the exception match below
+      flex is-unknown, false
+      flex loose, 'an unknown'
+
+      sift subject-type
+        case unknown
+          case not(is-error-type(subject-type))
+            save is-unknown, true
+        case dynamic
+          save is-unknown, true
+          save loose, 'a dynamic'
+        miss flex nothing, 0
+
+      sift subject-node
+        case variable
+          take name, name caught-subject
+
+          case
+            and
+              is-equal(loose, 'a dynamic')
+              st.caught-raises.has(caught-subject)
+
+            save is-unknown, false
+
+        miss flex nothing, 0
+
+      case and(is-unknown, is-above(match-cases.length, 0))
+        back
+          check-unknown-match
+            bind dispatch
+            bind st
+            bind node
+            bind env
+            bind result
+            bind loose
+
+      # a `like` under an arm names the type an unknown is
+      # tested for, and this subject is no unknown; scalar
+      # literal tags (`string`, `number`, `float`) are validated
+      # against the subject type below
+      flex cleared, make list
+
+      walk match-cases
+        take branch
+
+        flex lit-kind, arm-literal-kind(branch.type)
+
+        case is-absent(lit-kind)
+          sift branch.type
+            case some
+              say-hinted st
+                make type-mismatch
+                match-span
+                'a `like` under `case {branch.label}` names the type an unknown is tested for, and this sift is over {show-type(subject-type)}'
+                'take the `like` lines out of the arm'
+
+              save branch.type, make none
+
+            case none
+              flex nothing, 0
+
+        cleared.push(branch)
+
+      save node.cases, cleared
+
+      # `case some` and `case none` test a maybe. Over a
+      # boolean, a number, a text or a collection, which is
+      # never one, neither arm is ever taken: a `need false`
+      # boolean's `sift` with them was accepted until item 0056
+      flex no-maybe, false
+
+      sift subject-type
+        case boolean
+          save no-maybe, true
+        case number
+          save no-maybe, true
+        case float
+          save no-maybe, true
+        case string
+          save no-maybe, true
+        case unit
+          save no-maybe, true
+        case bytes
+          save no-maybe, true
+        case array
+          save no-maybe, true
+        case map
+          save no-maybe, true
+        miss flex nothing, 0
+
+      case no-maybe
+        walk cleared
+          take branch
+
+          case
+            and
+              is-equal(arm-literal-kind(branch.type), '')
+              or
+                is-equal(branch.label, 'some')
+                is-equal(branch.label, 'none')
+
+            say-hinted st
+              make type-mismatch
+              match-span
+              '`case {branch.label}` tests a maybe, and this sift is over {show-type(subject-type)}, which is never one, so the arm is never taken'
+              'test the value itself (`fork test` on a boolean), or declare it `like maybe` if it can be absent'
+
+      flex subject-var, narrow-path-key(subject-node)
+      flex has-otherwise, false
+
+      sift match-otherwise
+        case some
+          take otherwise-check
+          save has-otherwise, true
+        case none
+          flex nothing, 0
+
+      flex caught-without-form
+        and
+          not(st.records.has('exception'))
+          is-present(subject-var)
+          st.caught-raises.has(subject-var)
+
+      flex over-exception, false
+
+      sift subject-type
+        case named
+          take name, name subject-type-name
+
+          case is-equal(subject-type-name, 'exception')
+            walk cleared
+              take branch
+
+              case st.exception-props.has(branch.label)
+                save over-exception, true
+
+        miss flex nothing, 0
+
+      case or(over-exception, caught-without-form)
+        back
+          check-exception-match
+            bind dispatch
+            bind st
+            bind node
+            bind env
+            bind result
+
+      flex is-enum-subject, false
+      flex is-empty-closed, false
+
+      flex inferred-void-match
+        and
+          is-unresolved-result-var(st, result)
+          not(match-returns-value(cleared))
+
+      flex guard-strict
+        and
+          in-tail
+          not(is-void-result(st, result))
+          not(inferred-void-match)
+
+      sift subject-type
+        case named
+          take name, name enum-name
+
+          fork
+            case st.enums.has(enum-name)
+              save is-enum-subject, true
+
+              case
+                enum-closes st
+                  enum-name
+                  subject-type
+                  cleared
+                  has-otherwise
+                  guard-strict
+                  match-span
+
+                save node.closed, true
+            miss
+              walk cleared
+                take arm
+
+                case is-unequal(arm-literal-kind(arm.type), '')
+                  say-hinted st
+                    make type-mismatch
+                    match-span
+                    'cannot match literal `{arm.label}` against form "{enum-name}"'
+                    'sift a text, number, or boolean value for literal cases'
+
+              # only an unconstructible empty `mark hold`
+              # proposition (0 fields, 0 variants, `mark hold`,
+              # e.g. `form falsity / mark hold`) is closed on a
+              # zero-arm `sift`; inhabited 0-field unit records
+              # are constructible via `make` and never close a
+              # zero-arm match
+              case
+                and
+                  not(has-otherwise)
+                  is-equal(cleared.length, 0)
+                  is-uninhabited-empty-form(st, enum-name)
+
+                save node.closed, true
+                save is-empty-closed, true
+
+        case string
+          flex seen-texts, make list
+
+          walk cleared
+            take arm
+
+            flex lit-kind, arm-literal-kind(arm.type)
+
+            fork
+              case is-equal(lit-kind, 'string')
+                fork
+                  case contains(seen-texts, arm.label)
+                    say-hinted st
+                      make unexpected-node
+                      match-span
+                      'duplicate `case \'{arm.label}\'` arm in match on text: \'{arm.label}\' is already handled by an earlier arm'
+                      'remove the duplicate `case \'{arm.label}\'` arm'
+                  miss
+                    seen-texts.push(arm.label)
+              miss
+                fork
+                  case
+                    or
+                      is-equal(lit-kind, 'number')
+                      is-equal(lit-kind, 'float')
+
+                    say-hinted st
+                      make type-mismatch
+                      match-span
+                      'cannot match numeric literal `{arm.label}` against a `text` value'
+                      'quote it as `case \'{arm.label}\'` to match text'
+                  miss
+                    case
+                      not
+                        or
+                          is-equal(arm.label, 'some')
+                          is-equal(arm.label, 'none')
+
+                      say-hinted st
+                        make type-mismatch
+                        match-span
+                        'cannot match `{arm.label}` against a `text` value: text `sift` arms must be text literals'
+                        'write `case \'{arm.label}\'` to match the text literal'
+
+          case
+            and
+              not(has-otherwise)
+              is-above(cleared.length, 0)
+
+            say-hinted st
+              make non-exhaustive
+              match-span
+              'match on text needs a `miss` arm: literal cases cannot cover every text value'
+              'add a `miss` arm for every other text'
+
+        case number
+          flex seen-numbers, make list
+
+          walk cleared
+            take arm
+
+            flex lit-kind, arm-literal-kind(arm.type)
+
+            fork
+              case is-equal(lit-kind, 'number')
+                fork
+                  case contains(seen-numbers, arm.label)
+                    say-hinted st
+                      make unexpected-node
+                      match-span
+                      'duplicate `case {arm.label}` arm in match on number: `{arm.label}` is already handled by an earlier arm'
+                      'remove the duplicate `case {arm.label}` arm'
+                  miss
+                    seen-numbers.push(arm.label)
+              miss
+                fork
+                  case is-equal(lit-kind, 'string')
+                    say-hinted st
+                      make type-mismatch
+                      match-span
+                      'cannot match text literal \'{arm.label}\' against a `number` value'
+                      'write an integer literal such as `case 0` instead'
+                  miss
+                    fork
+                      case is-equal(lit-kind, 'float')
+                        say-hinted st
+                          make type-mismatch
+                          match-span
+                          'cannot match decimal literal `{arm.label}` against an integer `number` value'
+                          'write an integer literal or branch with `fork test`'
+                      miss
+                        case
+                          not
+                            or
+                              is-equal(arm.label, 'some')
+                              is-equal(arm.label, 'none')
+
+                          say-hinted st
+                            make type-mismatch
+                            match-span
+                            'cannot match `{arm.label}` against a `number` value: numeric `sift` arms must be integer literals'
+                            'write an integer literal such as `case 0`'
+
+          case
+            and
+              not(has-otherwise)
+              is-above(cleared.length, 0)
+
+            say-hinted st
+              make non-exhaustive
+              match-span
+              'match on number needs a `miss` arm: literal cases cannot cover every number'
+              'add a `miss` arm for every other number'
+
+        case float
+          case is-above(cleared.length, 0)
+            say-hinted st
+              make type-mismatch
+              match-span
+              'cannot `sift` over a `float` value with literal cases'
+              'branch on floating-point values with `fork test`'
+
+        case boolean
+          flex saw-true, false
+          flex saw-false, false
+          flex unconditional-true, false
+          flex unconditional-false, false
+          flex covered-true, false
+          flex covered-false, false
+
+          walk cleared
+            take arm
+
+            flex lit-kind, arm-literal-kind(arm.type)
+
+            case is-present(lit-kind)
+              say-hinted st
+                make type-mismatch
+                match-span
+                'cannot match literal `{arm.label}` against a `boolean` value'
+                'write `case true` or `case false` instead'
+
+              turn next
+
+            flex explicit-guard, arm-has-explicit-guard(arm)
+            flex arm-guarded, is-guarded-arm(st, arm)
+
+            fork
+              case is-equal(arm.label, 'true')
+                fork
+                  case unconditional-true
+                    say-hinted st
+                      make unexpected-node
+                      match-span
+                      'duplicate `case true` arm in match on boolean: `true` is already handled by an earlier arm'
+                      'remove the duplicate `case true` arm'
+                  miss
+                    save saw-true, true
+
+                    fork
+                      case not(arm-guarded)
+                        save unconditional-true, true
+                        save covered-true, true
+                      miss
+                        case and(not(guard-strict), not(explicit-guard))
+                          save covered-true, true
+              miss
+                fork
+                  case is-equal(arm.label, 'false')
+                    fork
+                      case unconditional-false
+                        say-hinted st
+                          make unexpected-node
+                          match-span
+                          'duplicate `case false` arm in match on boolean: `false` is already handled by an earlier arm'
+                          'remove the duplicate `case false` arm'
+                      miss
+                        save saw-false, true
+
+                        fork
+                          case not(arm-guarded)
+                            save unconditional-false, true
+                            save covered-false, true
+                          miss
+                            case and(not(guard-strict), not(explicit-guard))
+                              save covered-false, true
+                  miss
+                    case
+                      not
+                        or
+                          is-equal(arm.label, 'some')
+                          is-equal(arm.label, 'none')
+
+                      say-hinted st
+                        make type-mismatch
+                        match-span
+                        '"{arm.label}" is not a boolean value'
+                        'write `case true` or `case false`'
+
+          case
+            and
+              not(has-otherwise)
+              is-above(cleared.length, 0)
+
+            fork
+              case and(unconditional-true, unconditional-false)
+                save node.closed, true
+              miss
+                case not(and(covered-true, covered-false))
+                  fork
+                    case and(saw-true, saw-false)
+                      say st
+                        make non-exhaustive
+                        match-span
+                        'match on boolean does not unconditionally cover both `true` and `false` (guarded arm may not match)'
+                    miss
+                      flex missing-bool, make list
+
+                      case not(saw-true)
+                        missing-bool.push('true')
+
+                      case not(saw-false)
+                        missing-bool.push('false')
+
+                      flex missing-listed, missing-bool.join(', ')
+
+                      say-hinted st
+                        make non-exhaustive
+                        match-span
+                        'match on boolean does not cover: {missing-listed}'
+                        'add the missing case or a `miss` arm'
+
+        case unit
+          case
+            and
+              not(has-otherwise)
+              is-equal(cleared.length, 0)
+
+            save is-empty-closed, true
+
+        case variable
+          case
+            and
+              not(has-otherwise)
+              is-equal(cleared.length, 0)
+
+            save is-empty-closed, true
+
+        miss flex nothing, 0
+
+      case
+        and
+          not(has-otherwise)
+          is-equal(cleared.length, 0)
+          not(is-enum-subject)
+          not(is-empty-closed)
+
+        say-hinted st
+          make unexpected-node
+          match-span
+          '`sift` has no `case` or `miss` arms'
+          'add at least one `case` arm (or a `miss` fallback) under `sift`'
+
+      flex before-match-narrowing, copy-text-hash(st.narrowing)
+
+      save node.cases
+        checked-arms-with dispatch
+          st
+          subject-type
+          subject-var
+          cleared
+          match-span
+          env
+          result
+          in-tail
+
+      sift match-otherwise
+        case some
+          take otherwise-body
+
+          flex after-arms-narrowing, copy-text-hash(st.narrowing)
+          save st.narrowing, copy-text-hash(before-match-narrowing)
+
+          flex otherwise-checked
+            dispatch-check-body-at
+              bind dispatch
+              bind st
+              bind body, otherwise-body
+              bind env
+              bind result
+              bind in-tail
+
+          save after-arms-narrowing, intersect-narrowing(st, after-arms-narrowing)
+          save st.narrowing, after-arms-narrowing
+          save node.otherwise, make some, otherwise-checked
+
+        case none
+          flex nothing, 0
+
+      back node
+
+    miss back node

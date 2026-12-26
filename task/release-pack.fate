@@ -33,6 +33,8 @@ load @fate/base/environment
 
 load @fate/base/file/blocking
   find exists, name path-exists
+  find link-target
+  find path-kind
   find read-bytes
 
 load @fate/base/file/create
@@ -44,6 +46,7 @@ load @fate/base/math
 load @fate/base/path
   find join, name path-join
   find directory, name path-directory
+  find relative-path
   find resolve-path
 
 load @fate/base/process/current
@@ -53,14 +56,14 @@ load @fate/base/process/run-wait
   find run-wait
 
 load @fate/base/text
+  find split
+  find to-lower-case
   find trim
   find rune-count
   find rune-code-at
   find substring
 
 bind node-fs, name 'node:fs'
-
-bind node-path, name 'node:path'
 
 bind node-os, name 'node:os'
 
@@ -71,6 +74,18 @@ bind node-zlib, name 'node:zlib'
 form packed-payload
   link digest, like text
   link bytes, like number
+
+form folder-entry
+  link name, like text
+  link directory, like boolean
+  link file, like boolean
+
+form node-mode-stat
+  link mode, like number
+
+form spawn-bytes-result
+  link status, like number
+  link stdout, like bytes
 
 # whether a file name holds a secret or a key, refused in a
 # payload whatever folder it is in
@@ -86,7 +101,7 @@ bind is-secret-file
 # each with its name and whether it is a folder or a file
 bind folder-entries
   take directory, like text
-  like unknown
+  like list, like folder-entry
 
   case node
     role typescript
@@ -103,7 +118,7 @@ bind folder-entries
       })()
 
 bind entry-name
-  take entry, like unknown
+  take entry, like folder-entry
   like text
 
   case node
@@ -111,7 +126,7 @@ bind entry-name
       String({entry}.name)
 
 bind entry-is-directory
-  take entry, like unknown
+  take entry, like folder-entry
   like boolean
 
   case node
@@ -119,7 +134,7 @@ bind entry-is-directory
       ({entry}.directory === true)
 
 bind entry-is-file
-  take entry, like unknown
+  take entry, like folder-entry
   like boolean
 
   case node
@@ -706,22 +721,29 @@ task walk-tar-directory, mark private
     firm name, entry-name(entry)
     firm full-path, path-join(absolute-directory, name)
     firm child-posix, '{relative-posix}/{name}'
-    firm stat, node-fs.lstat-sync(full-path)
+    firm kind, path-kind(full-path)
 
-    fork
-      case stat.is-directory()
-        walk-tar-directory(chunks, full-path, child-posix, fixed-mtime)
-      case stat.is-symbolic-link()
-        firm target, node-fs.readlink-sync(full-path)
+    sift kind
+      case directory
+        walk-tar-directory
+          bind chunks, chunks
+          bind absolute-directory, full-path
+          bind relative-posix, child-posix
+          bind fixed-mtime, fixed-mtime
+      case link
+        firm target, link-target(full-path)
 
-        append-tar-entry chunks
-          child-posix
-          511
-          '2'
-          allocate(0)
-          target
-          fixed-mtime
-      case stat.is-file()
+        append-tar-entry
+          bind chunks, chunks
+          bind archive-path, child-posix
+          bind mode, 511
+          bind type-flag, '2'
+          bind content, allocate(0)
+          bind link-target, target
+          bind fixed-mtime, fixed-mtime
+      case file
+        firm stat, like node-mode-stat
+          node-fs.lstat-sync(full-path)
         flex normalized-mode, 420
 
         case is-unequal(bitwise-and(stat.mode, 73), 0)
@@ -729,13 +751,64 @@ task walk-tar-directory, mark private
 
         firm content, read-bytes(full-path)
 
-        append-tar-entry chunks
-          child-posix
-          normalized-mode
-          '0'
-          content
-          ''
-          fixed-mtime
+        append-tar-entry
+          bind chunks, chunks
+          bind archive-path, child-posix
+          bind mode, normalized-mode
+          bind type-flag, '0'
+          bind content, content
+          bind link-target, ''
+          bind fixed-mtime, fixed-mtime
+      case other
+        turn next
+
+task read-pigz-setting, mark private
+  like text
+
+  case has-variable('FATE_RELEASE_USE_PIGZ')
+    firm fate-value, to-lower-case(trim(variable('FATE_RELEASE_USE_PIGZ')))
+
+    case is-unequal(fate-value, '')
+      back fate-value
+
+  case has-variable('TERM_RELEASE_USE_PIGZ')
+    firm term-value, to-lower-case(trim(variable('TERM_RELEASE_USE_PIGZ')))
+
+    case is-unequal(term-value, '')
+      back term-value
+
+  back ''
+
+task resolve-pigz-binary, mark private
+  like text
+
+  firm setting, read-pigz-setting()
+
+  case or(is-equal(setting, '0'), is-equal(setting, 'false'))
+    back ''
+
+  flex found, ''
+
+  fork
+    mark unsafe
+    flex lookup-arguments, like list, like text
+      make list
+    lookup-arguments.push('pigz')
+
+    firm probe, run-wait('which', lookup-arguments)
+
+    case is-equal(probe.code, 0)
+      firm decoded, trim(to-text(probe.output))
+      firm parts, split(decoded, '\n')
+
+      case is-above(parts.length, 0)
+        save found, trim(parts.get(0))
+
+  halt take
+    take _problem
+    save found, ''
+
+  back found
 
 task compress-deterministic-gzip, mark private
   take tar-bytes, like bytes
@@ -743,11 +816,9 @@ task compress-deterministic-gzip, mark private
 
   flex raw-gzip, allocate(0)
   flex compressed, false
+  firm pigz-binary, resolve-pigz-binary()
 
-  case
-    or
-      and(has-variable('FATE_RELEASE_USE_PIGZ'), is-equal(variable('FATE_RELEASE_USE_PIGZ'), '1'))
-      and(has-variable('TERM_RELEASE_USE_PIGZ'), is-equal(variable('TERM_RELEASE_USE_PIGZ'), '1'))
+  case is-unequal(pigz-binary, '')
     flex pigz-arguments, like list, like text
       make list
 
@@ -757,8 +828,8 @@ task compress-deterministic-gzip, mark private
 
     fork
       mark unsafe
-      firm pigz-result
-        node-child.spawn-sync 'pigz'
+      firm pigz-result, like spawn-bytes-result
+        node-child.spawn-sync pigz-binary
           pigz-arguments
           make pigz-spawn-options
             bind input, tar-bytes
@@ -836,32 +907,29 @@ task find-secrets
   take dir, like text
   take home, like text
   take found, like list, like text
-  like void
 
   walk folder-entries(dir)
-    take site, name entry
+    take entry
     firm name, entry-name(entry)
-    firm at, node-path.join(dir, read name)
+    firm at, path-join(dir, read name)
 
-    fork test
-      hook test, entry-is-directory(entry)
-      hold
-        fork test
-          hook test, or(is-equal(read(name), '.base'), is-equal(read(name), '.git'))
-          hold
+    fork
+      case entry-is-directory(entry)
+        fork
+          case or(is-equal(read(name), '.base'), is-equal(read(name), '.git'))
             found.push(at)
           miss
-            find-secrets(at, home, found)
+            find-secrets
+              bind dir, at
+              bind home, home
+              bind found, found
       miss
-        fork test
-          hook test, is-secret-file(read name)
-          hold
+        fork
+          case is-secret-file(read name)
             found.push(at)
           miss
-            fork test
-              hook test, and(entry-is-file(entry), holds-home(at, home))
-              hold
-                found.push('{at} (holds {home})')
+            case and(entry-is-file(entry), holds-home(at, home))
+              found.push('{at} (holds {home})')
 
 # The last check before a payload is packed: nothing under the
 # staged `fate/` (its `node_modules` fetched from npm included)
@@ -871,31 +939,28 @@ task find-secrets
 # stops the release, naming the file
 task refuse-secrets
   take root, like text
-  like void
 
-  firm home, node-os.homedir()
-  flex found, make list
+  firm home, like text
+    node-os.homedir()
+  flex found, like list, like text
+    make list
 
-  find-secrets(root, home, found)
+  find-secrets
+    bind dir, root
+    bind home, home
+    bind found, found
 
-  fork test
-    hook test, is-above(list-size(found), 0)
-    hold
-      flex listed, ''
-      flex first, true
+  case is-above(found.length, 0)
+    flex shown-lines, like list, like text
+      make list
 
-      walk found
-        take site, name at
-        firm shown, node-path.relative(root, at)
-        fork test
-          hook test, first
-          hold
-            save listed, '  {shown}'
-            save first, false
-          miss
-            save listed, '{listed}\n  {shown}'
+    walk found
+      take at
+      firm shown, relative-path(root, at)
 
-      raise-error('the payload holds what is never published:\n{listed}')
+      shown-lines.push('  {shown}')
+
+    raise-error('the payload holds what is never published:\n{shown-lines.join('\n')}')
 
 # Pack `<stage>/<root-name>` deterministically into `file`,
 # returning its single-pass SHA-256 digest and byte count.
@@ -905,7 +970,11 @@ task pack-directory-deterministic
   take file, like text
   like packed-payload
 
-  back write-deterministic-tar-gz(stage, root-name, file)
+  back
+    write-deterministic-tar-gz
+      bind stage, stage
+      bind root-name, root-name
+      bind out-file, file
 
 # Refuse to pack a release payload missing the bundled standard
 # library (`deck/base/code`) or bundled grammars
@@ -913,41 +982,33 @@ task pack-directory-deterministic
 # `bin/` alone.
 task require-shipped-decks
   take root, like text
-  like void
 
-  flex required, make list
+  flex required, like list, like text
+    make list
 
   required.push('deck/base/code')
   required.push('deck/grammar/code')
 
-  flex missing, make list
+  flex missing, like list, like text
+    make list
 
   walk required
-    take relative-path
-    firm full-path, node-path.join(root, relative-path)
+    take relative-entry
+    firm full-path, path-join(root, relative-entry)
 
-    fork test
-      hook test, not(node-fs.exists-sync(full-path))
-      hold
-        missing.push(relative-path)
+    case not(path-exists(full-path))
+      missing.push(relative-entry)
 
-  fork test
-    hook test, is-above(list-size(missing), 0)
-    hold
-      flex listed, ''
-      flex first, true
+  case is-above(missing.length, 0)
+    flex missing-lines, like list, like text
+      make list
 
-      walk missing
-        take site, name item
-        fork test
-          hook test, first
-          hold
-            save listed, '  {item}'
-            save first, false
-          miss
-            save listed, '{listed}\n  {item}'
+    walk missing
+      take item
 
-      raise-error('release payload is missing required bundled decks:\n{listed}')
+      missing-lines.push('  {item}')
+
+    raise-error('release payload is missing required bundled decks:\n{missing-lines.join('\n')}')
 
 # Pack `<stage>/fate` into `file`: verify bundled stdlib and
 # grammars, write its file list (`hash.fate`, every file with
@@ -962,16 +1023,14 @@ task pack-payload
     fall false
   like packed-payload
 
-  firm root, node-path.join(stage, 'fate')
+  firm root, path-join(stage, 'fate')
 
   require-shipped-decks(root)
   write-file-list(root)
   refuse-secrets(root)
 
-  fork test
-    hook test, not(skip-leak-scan)
-    hold
-      check-payload-leaks(stage)
+  case not(skip-leak-scan)
+    check-payload-leaks(stage)
 
   back
     pack-directory-deterministic

@@ -1,0 +1,1771 @@
+# Flow-sensitive narrowing (`narrows-unknown`, `narrows-case`,
+# branch narrowing facts, and early-exit guards).
+
+load @fate/base/list
+  find list
+  find get
+  find contains
+
+load @fate/base/maybe
+  find maybe
+
+load @fate/base/text
+  find last-index-of
+  find substring
+  find starts-with
+  find rune-count
+
+load @fate/compiler/compile/node
+  find type
+  find expression
+  find statement
+  find function-param
+  find number-type
+  find float-type
+  find boolean-type
+  find string-type
+  find expression-span
+  find statement-branch
+  find match-case
+
+load @fate/compiler/compile/type-text
+  find show-type
+
+load @fate/compiler/check/scheme
+  find scheme
+  find env-undo-entry
+  find scoped-env-set
+  find restore-env-undo
+
+load @fate/compiler/check/seam
+  find type-test-of
+
+load ./state
+  find infer-state
+  find push-local-key
+  find restore-local-keys
+  find resolve-held
+  find unfold-held
+
+load ./support
+  find narrowed
+  find narrowing-fact
+  find narrow-path-key
+  find held-path-type
+  find enum-holds
+  find held-local
+  find strip-overload-suffix
+  find callee-name
+  find is-module-binding
+  find unwrap-negation
+  find copy-text-hash
+  find plain-scheme
+  find body-always-exits
+  find say-hinted
+  find say
+
+# ---- statements (part 5) ----
+# a narrowing task's answer
+task narrowed-of, mark private
+  take did, like boolean
+  take kept, like statement
+  like narrowed
+
+  back
+    make narrowed
+      bind narrows, did
+      bind node, kept
+
+# the items before position `at`
+task list-before, mark private
+  take items, like list statement-branch
+  take at, like number
+  like list statement-branch
+
+  flex out, make list
+  flex index, 0
+
+  walk items
+    take item
+
+    case is-below(index, at)
+      out.push(item)
+
+    save index, add(index, 1)
+
+  back out
+
+# the items from position `at` on
+task list-from, mark private
+  take items, like list statement-branch
+  take at, like number
+  like list statement-branch
+
+  flex out, make list
+  flex index, 0
+
+  walk items
+    take item
+
+    case is-minimum(index, at)
+      out.push(item)
+
+    save index, add(index, 1)
+
+  back out
+
+# the `miss` of a narrowed `if`: the branches after the first as
+# an `if` of their own, else the `if`'s own `miss`, else nothing
+task otherwise-of, mark private
+  take rest, like list statement-branch
+  take otherwise, like maybe list(statement)
+  like list statement
+
+  flex out, make list
+
+  case is-above(rest.length, 0)
+    flex first-rest, get(rest, 0)
+
+    flex chained
+      make statement.if
+        bind branches, rest
+        bind otherwise
+        bind span, expression-span(first-rest.cond)
+
+    out.push(chained)
+    back out
+
+  sift otherwise
+    case some
+      take written
+      back written
+    case none
+      back out
+
+# a statement a narrowing made, given the place row of the `if`
+# it replaces, where that carried one: the original rewrote the
+# `if` in place, so the match kept its row (traps T-0309: a row
+# of 0 is never written)
+task placed-like, mark private
+  take made, like statement
+  take was, like statement
+  like statement
+
+  flex row, 0
+
+  sift was
+    case if
+      take branches, name was-branches
+      take otherwise, name was-otherwise
+      take span, name was-span
+      take place-row, name was-row
+      save row, was-row
+
+    miss flex nothing, 0
+
+  case is-above(row, 0)
+    sift made
+      case match
+        save made.place-row, row
+      miss flex nothing, 0
+
+  back made
+
+# the names a body's own `save`s declare, at its top level
+task let-names, mark private
+  take body, like list statement
+  like list text
+
+  flex out, make list
+
+  walk body
+    take one
+
+    sift one
+      case let
+        take name, name declared-name
+        out.push(declared-name)
+      miss flex nothing, 0
+
+  back out
+
+# THE FIELDS OF A CASE THAT ITS ARM MAY BIND: the case's fields
+# no name in scope and no `save` of the body has. None when the
+# case has fields and every one would hide a name
+task selected-fields, mark private
+  take st, like infer-state
+  take env, like hash text, scheme
+  take form-name, like text
+  take variant, like text
+  take body, like list statement
+  like maybe list(text)
+
+  flex key, '{form-name}/{variant}'
+  flex fields, make list
+
+  case st.case-fields.has(key)
+    flex case-table, st.case-fields.get(key)
+
+    walk case-table.keys()
+      take field
+
+      fields.push(field)
+
+  flex taken, let-names(body)
+  flex free, make list
+
+  walk fields
+    take field
+
+    case
+      and
+        not(env.has(field))
+        not(contains(taken, field))
+
+      free.push field
+
+  case
+    and
+      is-above(fields.length, 0)
+      is-equal(free.length, 0)
+
+    back make none
+
+  back make some, free
+
+# a narrowed `if`'s arm: its binds written only when there are
+# any
+task case-arm, mark private
+  take variant, like text
+  take body, like list statement
+  take arm-binds, like list text
+  like match-case
+
+  flex arm
+    make match-case
+      bind label, variant
+      bind body
+
+  case is-above(arm-binds.length, 0)
+    save arm.binds, arm-binds
+
+  back arm
+
+# primitive type corresponding to an `unknown` type-test label
+# (`is-text`, `is-number`, ...)
+task narrowed-type-for-label, mark private
+  take label, like text
+  like maybe, like type
+
+  case
+    or
+      is-equal(label, 'text')
+      is-equal(label, 'string')
+
+    back make some, string-type()
+
+  case
+    or
+      is-equal(label, 'number')
+      is-equal(label, 'integer')
+
+    back make some, number-type()
+
+  case is-equal(label, 'float')
+    back make some, float-type()
+  case is-equal(label, 'boolean')
+    back make some, boolean-type()
+
+  back make none
+
+# remaining single variant of a two-variant enum when `excluded`
+# is ruled out, else ''
+task sole-other-variant, mark private
+  take st, like infer-state
+  take enum-name, like text
+  take excluded, like text
+  like text
+
+  case not(st.enums.has(enum-name))
+    back ''
+
+  flex others, make list
+
+  walk st.enums.get(enum-name)
+    take variant
+
+    case is-unequal(variant, excluded)
+      others.push(variant)
+
+  case is-equal(others.length, 1)
+    back get(others, 0)
+
+  back ''
+
+# literal equality narrowing for one orientation
+# `(subject-side, literal-side)`
+task equality-narrowing-side, mark private
+  take st, like infer-state
+  take env, like hash text, scheme
+  take subject-side, like expression
+  take literal-side, like expression
+  take positive, like boolean
+  like list narrowing-fact
+
+  flex out, make list
+
+  # 1. tag equality on a sum value: `is-equal(x/kind, 'some')`
+  sift subject-side
+    case member
+      take target, name tag-target
+      take name, name tag-field
+      take index, name tag-index
+
+      sift tag-index
+        case none
+          sift literal-side
+            case string
+              take value, name literal-tag
+
+              flex target-path, narrow-path-key(tag-target)
+
+              case is-present(target-path)
+                firm checked-value-4
+                  held-path-type
+                    bind st
+                    bind env
+                    bind node, tag-target
+
+                sift checked-value-4
+                  case some
+                    take target-raw
+
+                    flex target-type, unfold-held(st, resolve-held(st, target-raw))
+
+                    sift target-type
+                      case named
+                        take name, name form-name
+
+                        case st.union-tags.has(form-name)
+                          case is-equal(st.union-tags.get(form-name), tag-field)
+                            firm union-holds-variant
+                              enum-holds
+                                bind st
+                                bind enum-name, form-name
+                                bind variant, literal-tag
+
+                            case union-holds-variant
+                              fork
+                                case positive
+                                  out.push
+                                    make narrowing-fact.variant-fact
+                                      bind path, target-path
+                                      bind variant, literal-tag
+
+                                  back out
+                                miss
+                                  flex other
+                                    sole-other-variant
+                                      bind st
+                                      bind enum-name, form-name
+                                      bind excluded, literal-tag
+
+                                  case is-present(other)
+                                    out.push
+                                      make narrowing-fact.variant-fact
+                                        bind path, target-path
+                                        bind variant, other
+
+                                  back out
+
+                      miss save target-path, target-path
+
+                  case none
+                    save target-path, target-path
+
+            miss flex tag-field, tag-field
+
+        case some
+          flex tag-field, tag-field
+
+    miss flex nothing-tag, 0
+
+  # 2. constructor equality: `is-equal(x, make none)` / `is-equal(order/customer, make none)`
+  flex subject-path, narrow-path-key(subject-side)
+
+  case is-present(subject-path)
+    sift literal-side
+      case record
+        take name, name constructor-name
+        take fields, name constructor-fields
+
+        case is-equal(constructor-fields.length, 0)
+          firm checked-value-5
+            held-path-type
+              bind st
+              bind env
+              bind node, subject-side
+
+          sift checked-value-5
+            case some
+              take subject-raw
+
+              flex subject-type, unfold-held(st, resolve-held(st, subject-raw))
+
+              sift subject-type
+                case named
+                  take name, name form-name
+
+                  firm condition-value-6
+                    enum-holds
+                      bind st
+                      bind enum-name, form-name
+                      bind variant, constructor-name
+
+                  case condition-value-6
+                    fork
+                      case positive
+                        out.push
+                          make narrowing-fact.variant-fact
+                            bind path, subject-path
+                            bind variant, constructor-name
+
+                        back out
+                      miss
+                        flex other
+                          sole-other-variant
+                            bind st
+                            bind enum-name, form-name
+                            bind excluded, constructor-name
+
+                        case is-present(other)
+                          out.push
+                            make narrowing-fact.variant-fact
+                              bind path, subject-path
+                              bind variant, other
+
+                        back out
+
+                miss flex constructor-name, constructor-name
+
+            case none
+              flex constructor-name, constructor-name
+
+      case string
+        take value, name literal-text
+
+        firm checked-value-7
+          held-path-type
+            bind st
+            bind env
+            bind node, subject-side
+
+        sift checked-value-7
+          case some
+            take subject-raw
+
+            flex subject-type, unfold-held(st, resolve-held(st, subject-raw))
+
+            sift subject-type
+              case named
+                take name, name form-name
+
+                firm condition-value-8
+                  enum-holds
+                    bind st
+                    bind enum-name, form-name
+                    bind variant, literal-text
+
+                case condition-value-8
+                  fork
+                    case positive
+                      out.push
+                        make narrowing-fact.variant-fact
+                          bind path, subject-path
+                          bind variant, literal-text
+
+                      back out
+                    miss
+                      flex other
+                        sole-other-variant
+                          bind st
+                          bind enum-name, form-name
+                          bind excluded, literal-text
+
+                      case is-present(other)
+                        out.push
+                          make narrowing-fact.variant-fact
+                            bind path, subject-path
+                            bind variant, other
+
+                      back out
+
+              miss flex literal-text, literal-text
+
+          case none
+            flex literal-text, literal-text
+
+      miss save subject-path, subject-path
+
+  # 3. literal equality on an `unknown` or `dynamic` local: `is-equal(status, 'ok')`
+  case positive
+    sift subject-side
+      case variable
+        take name, name local-name
+
+        flex local-held
+          held-local
+            bind st
+            bind env
+            bind name, local-name
+
+        sift local-held
+          case some
+            take held-type
+
+            flex loose-local, false
+
+            sift held-type
+              case unknown
+                save loose-local, true
+              case dynamic
+                save loose-local, true
+              miss save loose-local, false
+
+            case loose-local
+              sift literal-side
+                case string
+                  out.push
+                    make narrowing-fact.type-fact
+                      bind local-name
+                      bind narrowed-type, string-type()
+
+                case integer
+                  out.push
+                    make narrowing-fact.type-fact
+                      bind local-name
+                      bind narrowed-type, number-type()
+
+                case float
+                  out.push
+                    make narrowing-fact.type-fact
+                      bind local-name
+                      bind narrowed-type, float-type()
+
+                case boolean
+                  out.push
+                    make narrowing-fact.type-fact
+                      bind local-name
+                      bind narrowed-type, boolean-type()
+
+                miss save loose-local, loose-local
+
+          case none
+            flex local-name, local-name
+
+      miss back out
+
+  back out
+
+# extract the variant label from either a bare `is-<variant>`
+# call or a receiver-dispatched `<form>_is-<variant>` method
+# call (stripping overload suffixes)
+task predicate-variant-label, mark private
+  take callee-identifier, like text
+  take form-name, like text
+  like text
+
+  flex stripped, strip-overload-suffix(callee-identifier)
+
+  case
+    and
+      is-above(rune-count(stripped), 3)
+      starts-with(stripped, 'is-')
+
+    back substring(stripped, 3)
+
+  case is-present(form-name)
+    flex prefixed, '{form-name}_is-'
+    flex prefix-size, rune-count(prefixed)
+
+    case
+      and
+        is-above(rune-count(stripped), prefix-size)
+        starts-with(stripped, prefixed)
+
+      back substring(stripped, prefix-size)
+
+    flex marker-index, last-index-of(stripped, '_is-')
+
+    case is-above(marker-index, 0)
+      flex owner-prefix
+        substring
+          bind value, stripped
+          bind start-index, 0
+          bind end-index, marker-index
+
+      case
+        or
+          is-equal(owner-prefix, form-name)
+          is-equal('{owner-prefix}__form', form-name)
+
+        back substring(stripped, add(marker-index, 4))
+
+  back ''
+
+# whether a statement list is a single `back true` or
+# `back false` matching `expected-boolean`
+task body-returns-boolean-literal, mark private
+  take statements, like list statement
+  take expected-boolean, like boolean
+  like boolean
+
+  case is-unequal(statements.length, 1)
+    back false
+
+  sift get(statements, 0)
+    case return
+      take value, name return-value
+
+      sift return-value
+        case some
+          take returned-expression
+
+          sift returned-expression
+            case boolean
+              take value, name literal-value
+              back is-equal(literal-value, expected-boolean)
+            miss back false
+
+        case none
+          back false
+
+    miss back false
+
+# verify that a method body is a canonical variant predicate
+# (`sift self / case <v> -> back true / others -> back false`)
+task is-canonical-variant-predicate-body, mark private
+  take st, like infer-state
+  take form-name, like text
+  take variant-label, like text
+  take parameters, like list function-param
+  take body, like list statement
+  like boolean
+
+  case
+    or
+      is-unequal(parameters.length, 1)
+      is-unequal(body.length, 1)
+
+    back false
+
+  flex self-name, get(parameters, 0).name
+
+  sift get(body, 0)
+    case match
+      take subject, name match-subject
+      take cases, name match-cases
+      take otherwise, name match-otherwise
+
+      sift match-subject
+        case variable
+          take name, name subject-name
+
+          case is-unequal(subject-name, self-name)
+            back false
+
+        miss back false
+
+      flex saw-target, false
+      flex covered-count, 0
+
+      walk match-cases
+        take match-arm
+
+        fork
+          case is-equal(match-arm.label, variant-label)
+            case not(body-returns-boolean-literal(match-arm.body, true))
+              back false
+
+            save saw-target, true
+          miss
+            case not(body-returns-boolean-literal(match-arm.body, false))
+              back false
+
+        save covered-count, add(covered-count, 1)
+
+      case not(saw-target)
+        back false
+
+      sift match-otherwise
+        case some
+          take miss-body
+          back body-returns-boolean-literal(miss-body, false)
+
+        case none
+          case st.enums.has(form-name)
+            back is-equal(covered-count, st.enums.get(form-name).length)
+
+          back false
+
+    miss back false
+
+# verify that a mangled `<form>_is-<variant>` method is a
+# genuine variant test
+task is-verified-variant-method, mark private
+  take st, like infer-state
+  take mangled-name, like text
+  take form-name, like text
+  take variant-label, like text
+  like boolean
+
+  flex found-function, false
+
+  walk st.program
+    take statement-node
+
+    sift statement-node
+      case function
+        take name, name function-name
+        take params, name function-params
+        take body, name function-body
+
+        case is-equal(function-name, mangled-name)
+          save found-function, true
+
+          case
+            and
+              is-equal(statement-node.stub, true)
+              is-equal(function-body.length, 0)
+
+            back
+              and
+                is-equal(form-name, 'maybe')
+                or
+                  is-equal(variant-label, 'some')
+                  is-equal(variant-label, 'none')
+
+          back
+            is-canonical-variant-predicate-body st
+              form-name
+              variant-label
+              function-params
+              function-body
+
+      miss turn next
+
+  case not(found-function)
+    back
+      and
+        is-equal(form-name, 'maybe')
+        or
+          is-equal(variant-label, 'some')
+          is-equal(variant-label, 'none')
+
+  back false
+
+# guard both `narrows-case` and `collect-branch-narrowings` so
+# user-defined `task is-<variant>`, local shadowing variables,
+# or custom non-canonical methods are never silently rewritten
+# to `match` or trusted for control-flow narrowing
+task is-trusted-variant-predicate, mark private
+  take st, like infer-state
+  take env, like hash text, scheme
+  take callee-name, like text
+  take form-name, like text
+  take variant-label, like text
+  like boolean
+
+  case env.has(callee-name)
+    firm callee-is-module-binding
+      is-module-binding
+        bind st
+        bind env
+        bind name, callee-name
+
+    case not(callee-is-module-binding)
+      back false
+
+  flex stripped, strip-overload-suffix(callee-name)
+
+  case
+    and
+      is-above(rune-count(stripped), 3)
+      starts-with(stripped, 'is-')
+
+    case
+      or
+        st.functions.has(callee-name)
+        env.has(callee-name)
+
+      back false
+
+    case st.method-table.has(form-name)
+      flex form-methods, st.method-table.get(form-name)
+
+      case form-methods.has(callee-name)
+        back
+          is-verified-variant-method st
+            form-methods.get(callee-name)
+            form-name
+            variant-label
+
+    back true
+
+  case st.own-task-files.has(callee-name)
+    back false
+
+  back
+    is-verified-variant-method
+      bind st
+      bind mangled-name, callee-name
+      bind form-name
+      bind variant-label
+
+# extract all flow-sensitive narrowings implied when `condition`
+# evaluates to `truthy`
+task collect-branch-narrowings
+  take st, like infer-state
+  take env, like hash text, scheme
+  take condition, like expression
+  take truthy, like boolean
+  like list narrowing-fact
+  # roam-reason: walks compound boolean condition trees
+  # recursively
+  mark roam
+
+  flex out, make list
+
+  # 1. negation flips polarity
+  sift unwrap-negation(condition)
+    case some
+      take inner-condition
+      back collect-branch-narrowings(st, env, inner-condition, not(truthy))
+    case none
+      flex nothing-neg, 0
+
+  # 2. compound conjunction/disjunction and equality operators
+  sift condition
+    case binary
+      take op, name binary-operator
+      take left, name binary-left
+      take right, name binary-right
+
+      sift binary-operator
+        case both
+          case truthy
+            flex saved-narrowing, copy-text-hash(st.narrowing)
+
+            flex env-undo, like list env-undo-entry
+              make list
+
+            firm narrow-local-mark, st.local-keys.length
+
+            flex left-facts
+              collect-branch-narrowings
+                bind st
+                bind env
+                bind condition, binary-left
+                bind truthy, true
+
+            walk left-facts
+              take fact
+
+              out.push(fact)
+
+            apply-narrowing-facts-scoped
+              bind st
+              bind branch-env, env
+              bind facts, left-facts
+              bind undo-log, env-undo
+
+            flex right-facts
+              collect-branch-narrowings
+                bind st
+                bind env
+                bind condition, binary-right
+                bind truthy, true
+
+            walk right-facts
+              take fact
+
+              out.push(fact)
+
+            restore-env-undo(env, env-undo)
+            restore-local-keys(st, narrow-local-mark)
+
+            save st.narrowing, saved-narrowing
+            back out
+
+          back out
+
+        case either
+          case not(truthy)
+            flex saved-narrowing, copy-text-hash(st.narrowing)
+
+            flex env-undo, like list env-undo-entry
+              make list
+
+            firm narrow-local-mark, st.local-keys.length
+
+            flex left-facts
+              collect-branch-narrowings
+                bind st
+                bind env
+                bind condition, binary-left
+                bind truthy, false
+
+            walk left-facts
+              take fact
+
+              out.push(fact)
+
+            apply-narrowing-facts-scoped
+              bind st
+              bind branch-env, env
+              bind facts, left-facts
+              bind undo-log, env-undo
+
+            flex right-facts
+              collect-branch-narrowings
+                bind st
+                bind env
+                bind condition, binary-right
+                bind truthy, false
+
+            walk right-facts
+              take fact
+
+              out.push(fact)
+
+            restore-env-undo(env, env-undo)
+            restore-local-keys(st, narrow-local-mark)
+
+            save st.narrowing, saved-narrowing
+            back out
+
+          back out
+
+        case equal
+          firm checked-value-9
+            equality-narrowing-side
+              bind st
+              bind env
+              bind subject-side, binary-left
+              bind literal-side, binary-right
+              bind positive, truthy
+
+          walk checked-value-9
+            take fact
+
+            out.push(fact)
+
+          firm checked-value-10
+            equality-narrowing-side
+              bind st
+              bind env
+              bind subject-side, binary-right
+              bind literal-side, binary-left
+              bind positive, truthy
+
+          walk checked-value-10
+            take fact
+
+            out.push(fact)
+
+          back out
+
+        case unequal
+          walk
+            equality-narrowing-side(st, env, binary-left, binary-right, not(truthy))
+            take fact
+
+            out.push(fact)
+
+          walk
+            equality-narrowing-side(st, env, binary-right, binary-left, not(truthy))
+            take fact
+
+            out.push(fact)
+
+          back out
+
+        miss back out
+
+    case call
+      take callee, name call-callee
+      take args, name call-arguments
+
+      sift call-callee
+        case variable
+          take name, name callee-identifier
+
+          # unlowered `and(a, b)` / `or(a, b)` /
+          # `is-equal(a, b)` / `is-unequal(a, b)`
+          case is-equal(call-arguments.length, 2)
+            flex first-argument, get(call-arguments, 0)
+            flex second-argument, get(call-arguments, 1)
+
+            case and(is-equal(callee-identifier, 'and'), truthy)
+              flex saved-narrowing, copy-text-hash(st.narrowing)
+
+              flex env-undo, like list env-undo-entry
+                make list
+
+              firm narrow-local-mark, st.local-keys.length
+
+              flex left-facts
+                collect-branch-narrowings
+                  bind st
+                  bind env
+                  bind condition, first-argument
+                  bind truthy, true
+
+              walk left-facts
+                take fact
+
+                out.push(fact)
+
+              apply-narrowing-facts-scoped
+                bind st
+                bind branch-env, env
+                bind facts, left-facts
+                bind undo-log, env-undo
+
+              flex right-facts
+                collect-branch-narrowings
+                  bind st
+                  bind env
+                  bind condition, second-argument
+                  bind truthy, true
+
+              walk right-facts
+                take fact
+
+                out.push(fact)
+
+              restore-env-undo(env, env-undo)
+              restore-local-keys(st, narrow-local-mark)
+
+              save st.narrowing, saved-narrowing
+              back out
+
+            case
+              and
+                is-equal(callee-identifier, 'or')
+                not(truthy)
+
+              flex saved-narrowing, copy-text-hash(st.narrowing)
+
+              flex env-undo, like list env-undo-entry
+                make list
+
+              firm narrow-local-mark, st.local-keys.length
+
+              flex left-facts
+                collect-branch-narrowings
+                  bind st
+                  bind env
+                  bind condition, first-argument
+                  bind truthy, false
+
+              walk left-facts
+                take fact
+
+                out.push(fact)
+
+              apply-narrowing-facts-scoped
+                bind st
+                bind branch-env, env
+                bind facts, left-facts
+                bind undo-log, env-undo
+
+              flex right-facts
+                collect-branch-narrowings
+                  bind st
+                  bind env
+                  bind condition, second-argument
+                  bind truthy, false
+
+              walk right-facts
+                take fact
+
+                out.push(fact)
+
+              restore-env-undo(env, env-undo)
+              restore-local-keys(st, narrow-local-mark)
+
+              save st.narrowing, saved-narrowing
+              back out
+
+            case
+              or
+                is-equal(callee-identifier, 'is-equal')
+                is-equal(callee-identifier, 'is-same')
+
+              firm checked-value-11
+                equality-narrowing-side
+                  bind st
+                  bind env
+                  bind subject-side, first-argument
+                  bind literal-side, second-argument
+                  bind positive, truthy
+
+              walk checked-value-11
+                take fact
+
+                out.push(fact)
+
+              firm checked-value-12
+                equality-narrowing-side
+                  bind st
+                  bind env
+                  bind subject-side, second-argument
+                  bind literal-side, first-argument
+                  bind positive, truthy
+
+              walk checked-value-12
+                take fact
+
+                out.push(fact)
+
+              back out
+
+            case
+              or
+                is-equal(callee-identifier, 'is-unequal')
+                is-equal(callee-identifier, 'is-different')
+
+              walk
+                equality-narrowing-side st
+                  env
+                  first-argument
+                  second-argument
+                  not(truthy)
+                take fact
+
+                out.push(fact)
+
+              walk
+                equality-narrowing-side st
+                  env
+                  second-argument
+                  first-argument
+                  not(truthy)
+                take fact
+
+                out.push(fact)
+
+              back out
+
+          # single-argument predicates: `is-<primitive>(x)` and
+          # `is-<variant>(path)`
+          case is-equal(call-arguments.length, 1)
+            flex subject, get(call-arguments, 0)
+
+            case truthy
+              sift type-test-of(condition)
+                case some
+                  take type-test
+
+                  case not(st.functions.has(type-test.test))
+                    firm checked-value-13
+                      held-local
+                        bind st
+                        bind env
+                        bind name, type-test.subject
+
+                    sift checked-value-13
+                      case some
+                        take local-type
+
+                        flex is-loose-local, false
+
+                        sift local-type
+                          case unknown
+                            save is-loose-local, true
+                          case dynamic
+                            save is-loose-local, true
+                          miss save is-loose-local, false
+
+                        case is-loose-local
+                          sift narrowed-type-for-label(type-test.label)
+                            case some
+                              take primitive-type
+
+                              out.push
+                                make narrowing-fact.type-fact
+                                  bind local-name, type-test.subject
+                                  bind narrowed-type, primitive-type
+
+                              back out
+
+                            case none
+                              save is-loose-local, is-loose-local
+
+                      case none
+                        flex is-loose-local, false
+
+                case none
+                  flex nothing-type-test, 0
+
+            flex subject-path, narrow-path-key(subject)
+
+            case is-present(subject-path)
+              firm checked-value-14
+                held-path-type
+                  bind st
+                  bind env
+                  bind node, subject
+
+              sift checked-value-14
+                case some
+                  take subject-raw
+
+                  flex subject-type, unfold-held(st, resolve-held(st, subject-raw))
+
+                  sift subject-type
+                    case named
+                      take name, name form-name
+
+                      flex variant-label
+                        predicate-variant-label(callee-identifier, form-name)
+
+                      case
+                        and
+                          is-present(variant-label)
+                          enum-holds
+                            bind st
+                            bind enum-name, form-name
+                            bind variant, variant-label
+                          is-trusted-variant-predicate
+                            bind st
+                            bind env
+                            bind callee-name, callee-identifier
+                            bind form-name
+                            bind variant-label
+
+                        fork
+                          case truthy
+                            out.push
+                              make narrowing-fact.variant-fact
+                                bind path, subject-path
+                                bind variant, variant-label
+
+                            back out
+                          miss
+                            flex other
+                              sole-other-variant
+                                bind st
+                                bind enum-name, form-name
+                                bind excluded, variant-label
+
+                            case is-present(other)
+                              out.push
+                                make narrowing-fact.variant-fact
+                                  bind path, subject-path
+                                  bind variant, other
+
+                            back out
+
+                    miss back out
+
+                case none
+                  back out
+
+        miss back out
+
+    miss back out
+
+  back out
+
+# apply extracted narrowing facts to `st/narrowing` and
+# `branch-env`, recording env mutations on `undo-log` so the
+# caller restores `branch-env` in O(delta)
+task apply-narrowing-facts-scoped
+  take st, like infer-state
+  take branch-env, like hash text, scheme
+  take facts, like list narrowing-fact
+  take undo-log, like list env-undo-entry
+
+  walk facts
+    take fact
+
+    sift fact
+      case variant-fact
+        take path
+        take variant
+        save st.narrowing.{path}, variant
+
+      case type-fact
+        take local-name
+        take narrowed-type
+
+        scoped-env-set branch-env
+          undo-log
+          local-name
+          plain-scheme(st, narrowed-type)
+
+        push-local-key(st, local-name)
+
+# fold a guard `if` whose branches all exit (with no `miss`)
+# over the remaining statements of the enclosing body whenever
+# negating its condition yields at least one narrowing fact
+task fold-early-exit-guard
+  take st, like infer-state
+  take node, like statement
+  take body, like list statement
+  take next-index, like number
+  take env, like hash text, scheme
+  like maybe statement
+
+  sift node
+    case if
+      take branches, name if-branches
+      take otherwise, name if-otherwise
+      take span, name if-span
+
+      sift if-otherwise
+        case some
+          back make none
+
+        case none
+          case is-equal(if-branches.length, 0)
+            back make none
+
+          flex all-exit, true
+          flex any-negative-fact, false
+
+          walk if-branches
+            take branch
+
+            case not(body-always-exits(branch.body))
+              save all-exit, false
+
+            flex negative-facts
+              collect-branch-narrowings
+                bind st
+                bind env
+                bind condition, branch.cond
+                bind truthy, false
+
+            case is-above(negative-facts.length, 0)
+              save any-negative-fact, true
+
+          case or(not(all-exit), not(any-negative-fact))
+            back make none
+
+          flex tail-statements, make list
+          flex index, next-index
+
+          walk case, is-below(index, body.length)
+            tail-statements.push(get(body, index))
+
+            save index, add(index, 1)
+
+          save node.otherwise, make some, tail-statements
+          back make some, node
+
+    miss back make none
+
+# AN `if` WHOSE FIRST TEST ASKS WHAT AN `unknown` LOCAL HOLDS
+# (`is-text(value)`), rewritten into the type-arm match a
+# `sift value / case text` builds, with the later branches as
+# its `miss`. A type test AFTER other tests splits the chain
+# there: the branches before it keep this `if`, and it starts a
+# new one in their `miss`, rewritten when that is checked. One
+# with a task of its name in scope is that task's. The statement
+# to keep is answered beside whether it narrowed (part 5)
+task narrows-unknown
+  take st, like infer-state
+  take node, like statement
+  take env, like hash text, scheme
+  like narrowed
+
+  sift node
+    case if
+      take branches, name if-branches
+      take otherwise, name if-otherwise
+      take span, name if-span
+
+      # the first branch whose test is a type test (plain or
+      # negated) of a name no task has
+      flex at, -1
+      flex index, 0
+
+      walk if-branches
+        take branch
+
+        case is-below(at, 0)
+          flex branch-condition, branch.cond
+
+          sift unwrap-negation(branch-condition)
+            case some
+              take inner-condition
+              save branch-condition, inner-condition
+            case none
+              save branch-condition, branch-condition
+
+          flex tested-at, type-test-of(branch-condition)
+
+          sift tested-at
+            case some
+              take test-at
+
+              case not(st.functions.has(test-at.test))
+                save at, index
+
+            case none
+              flex nothing, 0
+
+        save index, add(index, 1)
+
+      case is-below(at, 0)
+        back narrowed-of(false, node)
+
+      case is-above(at, 0)
+        flex before, list-before(if-branches, at)
+        flex after, list-from(if-branches, at)
+        flex first-after, get(after, 0)
+
+        flex split
+          make statement.if
+            bind branches, after
+            bind otherwise, if-otherwise
+            bind span, expression-span(first-after.cond)
+
+        flex split-list, make list
+        split-list.push(split)
+
+        save node.branches, before
+        save node.otherwise, make some, split-list
+
+        back narrowed-of(false, node)
+
+      flex first, get(if-branches, 0)
+      flex first-cond, first.cond
+      flex negated, false
+      flex unwrapped-cond, unwrap-negation(first-cond)
+
+      sift unwrapped-cond
+        case some
+          take inner-cond
+
+          save first-cond, inner-cond
+          save negated, true
+
+        case none
+          save negated, false
+
+      flex tested-first, type-test-of(first-cond)
+      flex test-name, ''
+      flex test-label, ''
+      flex subject-name, ''
+
+      sift tested-first
+        case some
+          take test-first
+
+          save test-name, test-first.test
+          save test-label, test-first.label
+          save subject-name, test-first.subject
+
+        case none
+          flex nothing, 0
+
+      flex held
+        held-local
+          bind st
+          bind env
+          bind name, subject-name
+
+      flex held-unknown, false
+      flex held-shown, ''
+
+      sift held
+        case some
+          take held-type
+
+          save held-shown, show-type(held-type)
+
+          # a `dynamic` is tested as an `unknown` is, the test
+          # lowered to the same type-arm `sift` (decision
+          # term/compiler/012 rule 4, item
+          # term-self-host-001-0770)
+          sift held-type
+            case unknown
+              save held-unknown, true
+            case dynamic
+              save held-unknown, true
+            miss flex nothing, 0
+
+        case none
+          flex nothing, 0
+
+      flex cond-args, make list
+      flex cond-is-call, false
+
+      sift first-cond
+        case call
+          take callee, name cond-callee
+          take args, name cond-given
+
+          save cond-is-call, true
+          save cond-args, cond-given
+
+        miss flex nothing, 0
+
+      case or(not(held-unknown), not(cond-is-call))
+        sift held
+          case some
+            say-hinted st
+              make type-mismatch
+              expression-span(first-cond)
+              '"{test-name}" tests what an unknown holds, and "{subject-name}" is {held-shown} already, so there is nothing to narrow'
+              'test the value itself, or take it `like unknown` where it is made'
+
+          case none
+            say st
+              make type-mismatch
+              expression-span(first-cond)
+              '"{test-name}" tests what an unknown local holds, and "{subject-name}" is no local'
+
+        back narrowed-of(false, node)
+
+      flex subject, get(cond-args, 0)
+      flex rest, list-from(if-branches, 1)
+      flex otherwise-list, otherwise-of(rest, if-otherwise)
+      flex positive-body, first.body
+      flex negative-body, otherwise-list
+
+      case negated
+        save positive-body, otherwise-list
+        save negative-body, first.body
+
+      flex arm
+        make match-case
+          bind label, test-label
+          bind body, positive-body
+
+      flex cases, make list
+      cases.push(arm)
+
+      flex made
+        make statement.match
+          bind subject
+          bind cases
+          bind otherwise, make some, negative-body
+          bind span, if-span
+
+      back narrowed-of(true, placed-like(made, node))
+
+    miss back narrowed-of(false, node)
+
+# AN `if` WHOSE FIRST TEST ASKS WHICH CASE A FORM VALUE IS
+# (`is-some(m)`, `is-<case>(local)` over a local whose form has
+# that case), rewritten into the `sift` it means: the branch is
+# the case's arm, so inside it the local is narrowed to the
+# case, and the rest is the `miss` (or the one case left, when
+# only one is). The arm binds the case's fields as locals only
+# where no name in scope, and no `save` in the branch, already
+# has the name. A form with a case whose fields would all hide
+# one is left as a plain test (gap 105,
+# term-decisions-2026-10-seam-0012) (part 5)
+task narrows-case
+  take st, like infer-state
+  take node, like statement
+  take env, like hash text, scheme
+  like narrowed
+
+  sift node
+    case if
+      take branches, name if-branches
+      take otherwise, name if-otherwise
+      take span, name if-span
+
+      case is-equal(if-branches.length, 0)
+        back narrowed-of(false, node)
+
+      flex first, get(if-branches, 0)
+      flex first-cond, first.cond
+      flex negated, false
+
+      sift unwrap-negation(first-cond)
+        case some
+          take inner-cond
+
+          save first-cond, inner-cond
+          save negated, true
+
+        case none
+          save negated, false
+
+      flex called-name, ''
+      flex subject, first-cond
+      flex subject-path, ''
+      flex fits-shape, false
+
+      sift first-cond
+        case call
+          take callee, name cond-callee
+          take args, name cond-given
+
+          case is-equal(cond-given.length, 1)
+            save subject, get(cond-given, 0)
+
+            sift cond-callee
+              case variable
+                take name, name cond-callee-name
+
+                flex candidate-path, narrow-path-key(subject)
+
+                case is-present(candidate-path)
+                  save called-name, cond-callee-name
+                  save subject-path, candidate-path
+                  save fits-shape, true
+
+              miss flex nothing, 0
+
+        miss flex nothing, 0
+
+      case not(fits-shape)
+        back narrowed-of(false, node)
+
+      flex held
+        held-path-type
+          bind st
+          bind env
+          bind node, subject
+
+      flex held-name, ''
+
+      sift held
+        case some
+          take held-type
+
+          sift held-type
+            case named
+              take name, name held-type-name
+              save held-name, held-type-name
+            miss flex nothing, 0
+
+        case none
+          flex nothing, 0
+
+      flex label, predicate-variant-label(called-name, held-name)
+
+      case or(is-absent(label), is-absent(held-name))
+        back narrowed-of(false, node)
+
+      firm condition-value-15
+        enum-holds
+          bind st
+          bind enum-name, held-name
+          bind variant, label
+
+      case not(condition-value-15)
+        back narrowed-of(false, node)
+
+      firm condition-value-16
+        is-trusted-variant-predicate
+          bind st
+          bind env
+          bind callee-name, called-name
+          bind form-name, held-name
+          bind variant-label, label
+
+      case not(condition-value-16)
+        back narrowed-of(false, node)
+
+      flex variants, st.enums.get(held-name)
+      flex rest, list-from(if-branches, 1)
+      flex otherwise-list, otherwise-of(rest, if-otherwise)
+      flex others, make list
+
+      walk variants
+        take variant
+
+        case is-unequal(variant, label)
+          others.push(variant)
+
+      flex positive-body, first.body
+      flex negative-body, otherwise-list
+
+      case negated
+        save positive-body, otherwise-list
+        save negative-body, first.body
+
+      flex own
+        selected-fields
+          bind st
+          bind env
+          bind form-name, held-name
+          bind variant, label
+          bind body, positive-body
+
+      flex no-fields, make list
+      flex last, make some, no-fields
+
+      case is-equal(others.length, 1)
+        save last
+          selected-fields(st, env, held-name, get(others, 0), negative-body)
+
+      flex own-binds, make list
+      flex last-binds, make list
+      flex refused, false
+
+      sift own
+        case some
+          take own-free
+          save own-binds, own-free
+        case none
+          save refused, true
+
+      sift last
+        case some
+          take last-free
+          save last-binds, last-free
+        case none
+          save refused, true
+
+      # a form of one case has nowhere to put an `else`, and a
+      # test of it is always true anyway
+      case
+        or
+          refused
+          and
+            is-equal(others.length, 0)
+            is-above(negative-body.length, 0)
+
+        back narrowed-of(false, node)
+
+      flex cases, make list
+
+      cases.push
+        case-arm
+          bind variant, label
+          bind body, positive-body
+          bind arm-binds, own-binds
+
+      case is-equal(others.length, 1)
+        cases.push(case-arm(get(others, 0), negative-body, last-binds))
+
+      case is-above(others.length, 1)
+        flex closed-otherwise
+          make statement.match
+            bind subject
+            bind cases
+            bind otherwise, make some, negative-body
+            bind span, if-span
+
+        back narrowed-of(true, placed-like(closed-otherwise, node))
+
+      flex made
+        make statement.match
+          bind subject
+          bind cases
+          bind span, if-span
+
+      back narrowed-of(true, placed-like(made, node))
+
+    miss back narrowed-of(false, node)

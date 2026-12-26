@@ -1,0 +1,3028 @@
+# Call argument arrangement, lean-call lifting, and overload
+# scoring/selection.
+
+load @fate/base/list
+  find list
+  find get
+  find contains
+
+load @fate/base/maybe
+  find maybe
+
+load @fate/base/text
+  find index-of
+
+load @fate/compiler/parser/diagnostic
+  find diagnose
+  find diagnostic-input
+  find marker
+  find span
+
+load @fate/compiler/compile/node
+  find type
+  find expression
+  find field-value
+  find is-error-type
+  find with-type
+  find expression-span
+  find statement-span
+
+load @fate/compiler/compile/type-text
+  find show-type
+
+load @fate/compiler/compile/surface
+  find is-presence-builtin
+
+load @fate/compiler/compile/node/rewrite
+  find copy-expression
+
+load @fate/compiler/check/scheme
+  find scheme
+
+load @fate/compiler/check/lean/nest
+  find lean-labels
+  find lean-calls-nested
+  find is-foldable
+
+load @fate/compiler/check/checker-switches
+  find refuses-ambiguous
+
+load @fate/compiler/check/draft-holes
+  find is-draft-recovery-mode
+
+load @fate/compiler/check/substitution
+  find holds-loose-clash
+  find is-width-clash
+  find snapshot-substitution
+  find rollback-substitution
+  find unify-types-deep
+  find effective-value-args
+
+load @fate/compiler/check/type/relations
+  find effect-mode
+  find comparison-is-equal
+  find effects-compatible
+  find value-args-compare
+  find is-never-type
+  find is-text-index-mismatch
+  find canonical-type-key
+
+load @fate/compiler/check/instance-search
+  find instance-goal
+  find local-bound
+  find resolve-instance-outcome
+
+load ./state
+  find infer-state
+  find hole
+  find arrangement
+  find task-signature
+  find type-bound
+  find instantiate
+  find resolve-held
+  find unfold-held
+  find ordinal
+
+load ./support
+  find text-at
+  find fallback-at
+  find flag-at
+  find say
+  find say-hinted
+  find arranged
+  find written-names
+  find text-position-in
+  find param-at
+  find labelled
+  find expressions-with
+  find expressions-spliced
+  find texts-spliced
+  find infer-dispatch
+  find texts-with
+  find dispatch-infer-expression
+  find callee-name
+  find arguments-of
+  find call-spreads
+  find has-any-spread
+  find with-arguments
+  find refuse-unexpected-spreads
+  find flags-with
+  find without-spreads
+  find pack-rest-value
+  find make-missing-argument-hole
+  find resolve-deep
+  find overload-score
+  find with-callee
+  find renamed-variable
+  find callee-of
+  find strip-overload-suffix
+  find strip-both-suffixes
+
+# A RECEIVER'S LABEL is its form's name: `bind list` names the
+# `self` of `list_push`. A call left to receiver dispatch reads
+# it so (the labels-in-order check below), and a call the import
+# binding sent to the method by its own name
+# (check/disambiguate.tree method-meant, once a task of the
+# program shares the name) must read it the same, or a file that
+# builds alone is refused inside a program that merely defines a
+# task of the method's name (term-self-host-001-1592:
+# tone.tree's `push` with `bind list`, refused once
+# key-trust.test.tree defined `push`)
+task names-receiver, mark private
+  take st, like infer-state
+  take callee, like text
+  take params, like list text
+  take label, like text
+  like boolean
+
+  case
+    or
+      is-equal(params.length, 0)
+      not(st.method-files.has(callee))
+
+    back false
+
+  case is-unequal(text-at(params, 0), 'self')
+    back false
+  case not(st.method-table.has(label))
+    back false
+
+  flex methods, st.method-table.get(label)
+  flex found, false
+
+  walk methods.keys()
+    take method
+
+    case is-equal(methods.get(method), callee)
+      save found, true
+
+  back found
+
+# a call that leaves out an argument while one of its arguments
+# is a list or a form made with values: `make list, <x>` and
+# `make pair, <a>, <b>` take the parts beside the name as their
+# values (item 0903), so a make written that way in the middle
+# of a call took the arguments after it (item 1186). Answers the
+# hint the refusal adds, or empty text when no argument is such
+# a make. The tree keeps no mark of values beside the name
+# against values under it, so a make with values under its name
+# gets the hint too, only ever on a call already refused
+task call-expression-kind, mark private
+  take given, like expression
+  like text
+
+  sift given
+    case map
+      back 'map'
+    case array
+      back 'array'
+    case string
+      back 'string'
+    case template
+      back 'string'
+    case integer
+      back 'integer'
+    case float
+      back 'float'
+    case boolean
+      back 'boolean'
+    case record
+      back 'named'
+    miss back ''
+
+task call-type-kind, mark private
+  take given, like type
+  like text
+
+  sift given
+    case map
+      back 'map'
+    case array
+      back 'array'
+    case string
+      back 'string'
+    case number
+      back 'integer'
+    case float
+      back 'float'
+    case boolean
+      back 'boolean'
+    case named
+      back 'named'
+    miss back ''
+
+task is-heterogeneous-call-items, mark private
+  take items, like list expression
+  like boolean
+
+  flex seen-kind, ''
+
+  walk items
+    take item
+
+    flex item-kind, call-expression-kind(item)
+
+    case is-present(item-kind)
+      fork
+        case is-absent(seen-kind)
+          save seen-kind, item-kind
+        miss
+          case is-unequal(seen-kind, item-kind)
+            back true
+
+  back false
+
+task is-swallowed-call-list, mark private
+  take element-type, like type
+  take next-parameter-type, like maybe, like type
+  take items, like list expression
+  like boolean
+
+  case is-equal(items.length, 0)
+    back false
+
+  flex first-kind, call-expression-kind(get(items, 0))
+  flex expected-kind, call-type-kind(element-type)
+
+  case
+    and
+      is-present(first-kind)
+      is-present(expected-kind)
+      is-unequal(first-kind, expected-kind)
+
+    back true
+
+  sift next-parameter-type
+    case some
+      take following-type
+
+      flex following-kind, call-type-kind(following-type)
+
+      case
+        and
+          is-present(first-kind)
+          is-equal(first-kind, following-kind)
+          is-unequal(expected-kind, first-kind)
+
+        back true
+
+    case none
+      flex nothing, 0
+
+  back is-heterogeneous-call-items(items)
+
+# When a positional call leaves out required arguments because
+# an empty `make list` swallowed trailing sibling arguments that
+# are syntactically incompatible with the list parameter's
+# element type (such as `call(make list, make hash, 'ok')`),
+# split the empty list from the sibling arguments while leaving
+# homogeneous cases like `count('a', make list, 'b')` untouched
+# so Decision 1188's `make(list)` diagnostic still fires.
+task unswallow-empty-call-list, mark private
+  take state, like infer-state
+  take signature, like task-signature
+  take call-arguments, like list expression
+  take argument-names, like list text
+  like list expression
+
+  flex required-count, 0
+  flex parameter-index, 0
+
+  walk signature.params
+    take parameter
+
+    flex has-fallback, false
+
+    sift fallback-at(signature, parameter-index)
+      case some
+        save has-fallback, true
+      case none
+        save has-fallback, false
+
+    case
+      and
+        not(flag-at(signature.optional, parameter-index))
+        not(has-fallback)
+
+      save required-count, add(required-count, 1)
+
+    save parameter-index, add(parameter-index, 1)
+
+  case is-minimum(call-arguments.length, required-count)
+    back call-arguments
+
+  walk argument-names
+    take label
+
+    case is-present(label)
+      back call-arguments
+
+  flex expanded, make list
+  flex changed, false
+  flex argument-index, 0
+
+  walk call-arguments
+    take argument
+
+    flex did-split, false
+
+    case
+      and
+        not(changed)
+        is-below(argument-index, signature.params.length)
+
+      flex expected-type
+        resolve-held(state, get(signature.params, argument-index))
+
+      flex next-parameter, make none
+
+      case is-below(add(argument-index, 1), signature.params.length)
+        flex following-parameter-type
+          resolve-held(state, get(signature.params, add(argument-index, 1)))
+
+        save next-parameter, make some, following-parameter-type
+
+      sift argument
+        case array
+          take items, name list-items
+          take span, name list-span
+          take type, name list-type
+
+          case
+            and
+              is-above(list-items.length, 0)
+              is-maximum(add(call-arguments.length, list-items.length), signature.params.length)
+
+            flex should-split, false
+
+            sift expected-type
+              case array
+                take element, name parameter-element-type
+
+                save should-split
+                  is-swallowed-call-list resolve-held(state, parameter-element-type)
+                    next-parameter
+                    list-items
+
+              case variable
+                save should-split
+                  or
+                    is-heterogeneous-call-items(list-items)
+                    is-equal(call-expression-kind(get(list-items, 0)), 'map')
+
+              case unknown
+                save should-split
+                  or
+                    is-heterogeneous-call-items(list-items)
+                    is-equal(call-expression-kind(get(list-items, 0)), 'map')
+
+              case dynamic
+                save should-split
+                  or
+                    is-heterogeneous-call-items(list-items)
+                    is-equal(call-expression-kind(get(list-items, 0)), 'map')
+
+              miss save should-split, false
+
+            case should-split
+              flex empty-list
+                make expression.array
+                  bind items, make list
+                  bind span, list-span
+
+              expanded.push(empty-list)
+
+              walk list-items
+                take trailing
+
+                expanded.push(trailing)
+
+              save changed, true
+              save did-split, true
+
+        miss save did-split, false
+
+    case not(did-split)
+      expanded.push(argument)
+
+    save argument-index, add(argument-index, 1)
+
+  case changed
+    back expanded
+
+  back call-arguments
+
+task left-out-hint, mark private
+  take args, like list expression
+  like text
+
+  walk args
+    take arg
+
+    sift arg
+      case array
+        take items, name arg-items
+
+        case is-above(arg-items.length, 0)
+          back 'the values beside `make list` join the list (`make list, <x>` is the one-item list), so the arguments after it went into it. An empty list as an argument is `make(list)`'
+
+      case record
+        take name
+        take fields
+
+        case is-above(fields.length, 0)
+          back 'the values beside `make {name}` join it, so the arguments after it went into it. Close it with `make({name}, ...)`'
+
+      miss flex nothing, 0
+
+  back ''
+
+# a call left out an argument: refused, with the hint of
+# left-out-hint when it has one
+task say-left-out, mark private
+  take st, like infer-state
+  take at, like span
+  take message, like text
+  take args, like list expression
+
+  flex hint, left-out-hint(args)
+
+  fork
+    case is-absent(hint)
+      say st
+        make type-mismatch
+        at
+        message
+    miss
+      say-hinted st
+        make type-mismatch
+        at
+        message
+        hint
+
+# arrange-arguments' answer
+task arranged-of, mark private
+  take kept, like expression
+  take args, like list expression
+  take left-out, like list number
+  like arranged
+
+  flex made-arrangement
+    make arrangement
+      bind args
+      bind left-out
+
+  back
+    make arranged
+      bind node, kept
+      bind arrangement, made-arrangement
+
+# whether a call is written lean
+task call-lean, mark private
+  take node, like expression
+  like boolean
+
+  sift node
+    case call
+      take callee, name lean-called
+      take args, name lean-given
+      take span, name lean-at
+      take type, name lean-type
+      take names, name lean-names
+      take lean, name lean-flag
+      back lean-flag
+
+    miss back false
+
+# a call's argument names, `''` for each argument when it wrote
+# none (`node.names ?? node.args.map(() => '')`)
+task names-of-call, mark private
+  take node, like expression
+  take count, like number
+  like list text
+
+  flex out, written-names(node)
+
+  case is-equal(out.length, 0)
+    flex at, 0
+
+    walk case, is-below(at, count)
+      out.push('')
+
+      save at, add(at, 1)
+
+  back out
+
+# which of a call's argument names came from a property head,
+# copied
+task lean-names-of-call, mark private
+  take node, like expression
+  like list boolean
+
+  flex out, make list
+
+  sift node
+    case call
+      take callee, name flags-called
+      take args, name flags-given
+      take span, name flags-at
+      take type, name flags-type
+      take names, name flags-names
+      take lean, name flags-lean
+      take lean-names, name flags-written
+
+      walk flags-written
+        take one
+
+        out.push(one)
+
+    miss flex nothing, 0
+
+  back out
+
+# a call with its argument names dropped (the original deleted
+# `names`; a need-false list's default is its absence)
+task without-names, mark private
+  take node, like expression
+  like expression
+
+  sift node
+    case call
+      flex no-names, make list
+      save node.names, no-names
+    miss flex nothing, 0
+
+  back node
+
+# a call with its labels and its lean marks dropped
+task without-labels, mark private
+  take node, like expression
+  like expression
+
+  flex kept, without-lean(node)
+  back without-names(kept)
+
+# a call with its lean marks dropped, once its lean surface is
+# settled
+task without-lean, mark private
+  take node, like expression
+  like expression
+
+  sift node
+    case call
+      flex no-flags, make list
+      flex no-shapes, make list
+      save node.lean-names, no-flags
+      save node.lean-shaped, no-shapes
+      save node.lean, false
+
+    miss flex nothing, 0
+
+  back node
+
+# A LEAN CALL OF A FORM'S NAME AS ITS CONSTRUCTION: the call
+# rewritten into a `record` of its labels, keeping the call's
+# span, type and place row, as the original rewrote the node in
+# place
+task construction-of, mark private
+  take node, like expression
+  take form-name, like text
+  take fields, like list field-value
+  like expression
+
+  flex at, expression-span(node)
+
+  flex made
+    make expression.record
+      bind name, form-name
+      bind fields
+      bind span, at
+      bind lean, true
+
+  flex row, 0
+
+  sift node
+    case call
+      take callee, name was-callee
+      take args, name was-args
+      take span, name was-span
+      take type, name was-type
+
+      sift was-type
+        case some
+          take was-type-value
+          save made, with-type(made, was-type-value)
+        case none
+          flex nothing, 0
+
+      save row, place-row
+
+    miss flex nothing, 0
+
+  case is-above(row, 0)
+    sift made
+      case record
+        save made.place-row, row
+      miss flex nothing, 0
+
+  back made
+
+# the unit placeholder at a span
+task unit-at, mark private
+  take at, like span
+  like expression
+
+  back
+    make expression.unit
+      bind span, at
+
+# an expression's span set where it stands
+task spanned-at, mark private
+  take one, like expression
+  take at, like span
+  like expression
+
+  sift one
+    case integer
+      save one.span, at
+    case float
+      save one.span, at
+    case boolean
+      save one.span, at
+    case string
+      save one.span, at
+    case template
+      save one.span, at
+    case unit
+      save one.span, at
+    case null
+      save one.span, at
+    case variable
+      save one.span, at
+    case binary
+      save one.span, at
+    case unary
+      save one.span, at
+    case call
+      save one.span, at
+    case array
+      save one.span, at
+    case map
+      save one.span, at
+    case record
+      save one.span, at
+    case member
+      save one.span, at
+    case await
+      save one.span, at
+    case closure
+      save one.span, at
+    case conditional
+      save one.span, at
+    case hole
+      save one.span, at
+
+  back one
+
+# the empty value of a `need false` map, list or text, typed as
+# the parameter, none for any other type
+task empty-value, mark private
+  take given, like type
+  take at, like span
+  like maybe expression
+
+  sift given
+    case map
+      flex no-entries, make list
+
+      flex made
+        make expression.map
+          bind entries, no-entries
+          bind span, at
+          bind type, make some, given
+
+      back make some, made
+
+    case array
+      flex no-items, make list
+
+      flex made
+        make expression.array
+          bind items, no-items
+          bind span, at
+          bind type, make some, given
+
+      back make some, made
+
+    case string
+      flex made
+        make expression.string
+          bind value, ''
+          bind span, at
+          bind type, make some, given
+
+      back make some, made
+
+    miss back make none
+
+# A `need false` MAYBE LEFT OUT BEFORE AN ARGUMENT THE CALL
+# FILLS is none (decision 176 of
+# term/self-host/change/001-finish-self-host, rule 1: a caller
+# leaves an absent argument out). It is the `make none` a caller
+# would write, left untyped, so the call infers it against the
+# parameter as it infers a written one, and each backend emits
+# its own none. Any other type answers none here, and the gap
+# stays refused (item term-self-host-001-1605: `bind retries`
+# after host and credentials was refused, needing insecure)
+task left-out-maybe, mark private
+  take given, like type
+  take at, like span
+  like maybe expression
+
+  sift given
+    case named
+      take name, name type-name
+
+      case is-equal(type-name, 'maybe')
+        flex no-fields, make list
+
+        flex made
+          make expression.record
+            bind name, 'none'
+            bind fields, no-fields
+            bind span, at
+
+        back make some, made
+
+    miss flex nothing, 0
+
+  back make none
+
+# whether the parameter a label names takes one value: a
+# parameter of the callee that is not a list
+task single-here, mark private
+  take st, like infer-state
+  take signature, like task-signature
+  take name, like text
+  like boolean
+
+  flex at, text-position-in(signature.names, name)
+
+  case is-below(at, 0)
+    back false
+
+  flex held, resolve-held(st, param-at(signature, at))
+
+  sift held
+    case array
+      back false
+    miss back true
+
+# AN INLINE COMMA AFTER A BARE-WORD VALUE, on a lean call:
+# `pick a true, b true` parses as `pick(a(true, b(true)))`, so
+# the parameter named second lands inside the one named first. A
+# trailing item lifts out only when its head names ANOTHER
+# parameter of this callee and the parameter it leaves takes ONE
+# value, so a list parameter keeps everything
+task lean-lifted, mark private
+  take st, like infer-state
+  take signature, like task-signature
+  take args, like list expression
+  take names, like list text
+  like labelled
+
+  flex out-args, args
+  flex out-names, names
+  flex i, 0
+
+  walk case, is-below(i, out-args.length)
+    flex going, true
+
+    walk case, going
+      save going, false
+      flex name, text-at(out-names, i)
+      flex arg, get(out-args, i)
+
+      firm takes-single
+        single-here
+          bind st
+          bind signature
+          bind name
+
+      case and(is-present(name), takes-single)
+        sift arg
+          case array
+            take items, name arg-items
+
+            case is-minimum(arg-items.length, 2)
+              flex last, get(arg-items, subtract(arg-items.length, 1))
+
+              sift last
+                case call
+                  take callee, name last-callee
+                  take args, name last-args
+                  take span, name last-span
+                  take type, name last-type
+                  take names, name last-names
+
+                  sift last-callee
+                    case variable
+                      take name, name last-callee-name
+
+                      case contains(signature.names, last-callee-name)
+                        flex labels, make list
+
+                        walk last-names
+                          take one
+
+                          labels.push(one)
+
+                        flex foreign, false
+
+                        walk labels
+                          take one
+
+                          case
+                            and
+                              is-present(one)
+                              not(contains(signature.names, one))
+
+                            save foreign, true
+
+                        case not(foreign)
+                          flex carried-names, make list
+                          flex carried-args, make list
+                          flex positional, make list
+                          flex at, 0
+
+                          walk last-args
+                            take one
+
+                            flex label, text-at(labels, at)
+
+                            fork
+                              case is-present(label)
+                                carried-names.push(label)
+                                carried-args.push(one)
+                              miss
+                                positional.push(one)
+
+                            save at, add(at, 1)
+
+                          flex popped, make list
+                          flex item-at, 0
+
+                          walk arg-items
+                            take item
+
+                            case is-below(item-at, subtract(arg-items.length, 1))
+                              popped.push(item)
+
+                            save item-at, add(item-at, 1)
+
+                          save arg.items, popped
+
+                          save out-args
+                            expressions-with
+                              bind values, out-args
+                              bind at, i
+                              bind value, arg
+
+                          flex lifted-items
+                            make expression.array
+                              bind items, positional
+                              bind span, last-span
+
+                          flex inserted, make list
+                          inserted.push(lifted-items)
+
+                          walk carried-args
+                            take one
+
+                            inserted.push(one)
+
+                          flex inserted-names, make list
+                          inserted-names.push(last-callee-name)
+
+                          walk carried-names
+                            take one
+
+                            inserted-names.push(one)
+
+                          save out-args
+                            expressions-spliced(out-args, add(i, 1), inserted)
+
+                          save out-names
+                            texts-spliced(out-names, add(i, 1), inserted-names)
+
+                          save going, true
+
+                    miss flex nothing, 0
+
+                miss flex nothing, 0
+
+          miss flex nothing, 0
+
+    save i, add(i, 1)
+
+  back
+    make labelled
+      bind args, out-args
+      bind names, out-names
+
+# A PROPERTY HEAD GIVEN TWICE, on a lean call: a list parameter
+# accumulates its heads, so `states <a>` on one line and
+# `states <b>` on the next is one list of two; anything else
+# keeps the "given twice" refusal
+task lean-accumulated, mark private
+  take st, like infer-state
+  take signature, like task-signature
+  take args, like list expression
+  take names, like list text
+  like labelled
+
+  flex by-name, make hash
+  flex at, 0
+
+  walk names
+    take name
+
+    case is-present(name)
+      flex seen-at, make list
+
+      case by-name.has(name)
+        save seen-at, by-name.get(name)
+
+      seen-at.push(at)
+
+      save by-name.{name}, seen-at
+
+    save at, add(at, 1)
+
+  flex out-args, args
+  flex drop, make list
+
+  walk by-name.keys()
+    take name
+
+    flex positions, by-name.get(name)
+
+    case is-minimum(positions.length, 2)
+      flex index, text-position-in(signature.names, name)
+      flex param, resolve-held(st, param-at(signature, index))
+      flex param-list, false
+
+      sift param
+        case array
+          save param-list, true
+        miss flex nothing, 0
+
+      flex all-arrays, true
+
+      walk positions
+        take position
+
+        sift get(out-args, position)
+          case array
+            flex nothing, 0
+          miss save all-arrays, false
+
+      case
+        and
+          is-minimum(index, 0)
+          param-list
+          all-arrays
+
+        flex first-at, get(positions, 0)
+        flex gathered, make list
+
+        walk positions
+          take position
+
+          sift get(out-args, position)
+            case array
+              take items, name gathered-items
+
+              walk gathered-items
+                take item
+
+                gathered.push(item)
+
+            miss flex nothing, 0
+
+        flex first, get(out-args, first-at)
+
+        sift first
+          case array
+            save first.items, gathered
+          miss flex nothing, 0
+
+        save out-args
+          expressions-with
+            bind values, out-args
+            bind at, first-at
+            bind value, first
+
+        flex later-at, 0
+
+        walk positions
+          take position
+
+          case is-above(later-at, 0)
+            drop.push(position)
+
+          save later-at, add(later-at, 1)
+
+  case is-equal(drop.length, 0)
+    back
+      make labelled
+        bind args, out-args
+        bind names
+
+  flex kept-args, make list
+  save at, 0
+
+  walk out-args
+    take one
+
+    case not(contains(drop, at))
+      kept-args.push(one)
+
+    save at, add(at, 1)
+
+  flex kept-names, make list
+  save at, 0
+
+  walk names
+    take one
+
+    case not(contains(drop, at))
+      kept-names.push(one)
+
+    save at, add(at, 1)
+
+  back
+    make labelled
+      bind args, kept-args
+      bind names, kept-names
+
+# A FLAG IS AN UNBOUND WORD: a positional bare word the resolver
+# left unbound that names a boolean parameter is that parameter
+# set to true; one that names none is refused as the unknown
+# name it is. A named property's one-item list is its one value
+# where the parameter is not a list (one child that is itself a
+# list fills a list parameter directly), and more than one is
+# refused
+task lean-flagged, mark private
+  take dispatch, like infer-dispatch
+  take st, like infer-state
+  take signature, like task-signature
+  take callee, like text
+  take args, like list expression
+  take names, like list text
+  take env, like maybe hash(text, scheme)
+  like labelled
+
+  flex out-args, args
+  flex out-names, names
+  flex seen, make hash
+  flex i, 0
+
+  walk case, is-below(i, out-args.length)
+    flex name, text-at(out-names, i)
+    flex arg, get(out-args, i)
+
+    fork
+      case is-absent(name)
+        sift arg
+          case variable
+            take name, name word-name
+            take span, name word-span
+            take type, name word-type
+            take binding, name word-binding
+
+            flex unbound, true
+
+            sift word-binding
+              case some
+                save unbound, false
+              case none
+                flex nothing, 0
+
+            flex is-flag, false
+
+            case
+              and
+                unbound
+                contains(signature.names, word-name)
+                not(seen.has(word-name))
+
+              flex flag-type
+                resolve-held st
+                  param-at(signature, text-position-in(signature.names, word-name))
+
+              sift flag-type
+                case boolean
+                  save is-flag, true
+                miss flex nothing, 0
+
+            fork
+              case is-flag
+                save out-names
+                  texts-with
+                    bind values, out-names
+                    bind at, i
+                    bind value, word-name
+
+                flex flag
+                  make expression.boolean
+                    bind value, true
+                    bind span, word-span
+
+                save out-args
+                  expressions-with
+                    bind values, out-args
+                    bind at, i
+                    bind value, flag
+
+                save seen.{word-name}, true
+              miss
+                case unbound
+                  say st
+                    make unknown-name
+                    word-span
+                    'the name "{word-name}" is not defined, and "{callee}" has no boolean parameter of that name for it to be a flag of'
+
+          miss flex nothing, 0
+      miss
+        save seen.{name}, true
+        flex index, text-position-in(signature.names, name)
+
+        case is-minimum(index, 0)
+          sift arg
+            case array
+              take items, name property-items
+              take span, name property-span
+
+              flex param, resolve-held(st, param-at(signature, index))
+              flex param-list, false
+
+              sift param
+                case array
+                  save param-list, true
+                miss flex nothing, 0
+
+              fork
+                case param-list
+                  # one child that is itself a list fills the
+                  # list parameter directly; its own type tells
+                  # them apart
+                  case is-equal(property-items.length, 1)
+                    sift env
+                      case some
+                        take scope
+
+                        flex item-found
+                          dispatch-infer-expression dispatch
+                            st
+                            get(property-items, 0)
+                            scope
+
+                        flex one-item, make list
+                        one-item.push(item-found.node)
+
+                        save arg.items, one-item
+
+                        save out-args
+                          expressions-with
+                            bind values, out-args
+                            bind at, i
+                            bind value, arg
+
+                        flex item-held, resolve-held(st, item-found.type)
+
+                        sift item-held
+                          case array
+                            save out-args
+                              expressions-with
+                                bind values, out-args
+                                bind at, i
+                                bind value, item-found.node
+
+                          miss flex nothing, 0
+
+                      case none
+                        flex nothing, 0
+                miss
+                  case is-equal(property-items.length, 1)
+                    save out-args, expressions-with(out-args, i, get(property-items, 0))
+
+                  case is-above(property-items.length, 1)
+                    say st
+                      make type-mismatch
+                      property-span
+                      '"{name}" of "{callee}" takes one value, and this gives {property-items.length}'
+
+            miss flex nothing, 0
+
+    save i, add(i, 1)
+
+  back
+    make labelled
+      bind args, out-args
+      bind names, out-names
+
+# a call's arguments put in the callee's declared positions, its
+# defaults filled, its lean labels placed (part 6)
+task arrange-arguments-with
+  take dispatch, like infer-dispatch
+  take st, like infer-state
+  take node, like expression
+  take env, like maybe hash(text, scheme)
+  like arranged
+
+  flex callee, callee-name(node)
+  flex no-positions, make list
+  flex has-signature, st.functions.has(callee)
+  flex in-local-scope, false
+
+  sift env
+    case some
+      take scope
+
+      case scope.has(callee)
+        save in-local-scope, true
+
+    case none
+      flex nothing, 0
+
+  # A FORM's bare head under lean is a construction; a METHOD
+  # NAME or local value binding in scope is a call, even where a
+  # form shares it
+  flex construction
+    and
+      not(has-signature)
+      not(st.method-names.has(callee))
+      not(in-local-scope)
+      or
+        st.records.has(callee)
+        st.variant-enum.has(callee)
+
+  flex current, node
+
+  # A LEAN LABEL THAT NAMES NO PARAMETER IS A NESTED CALL
+  # (check/lean-nest.tree): the ones only the checker's tables
+  # hold, a form or a variant written positionally under a call.
+  # Never under a construction, where labels are fields
+  case not(construction)
+    flex signature-names, make list
+
+    case has-signature
+      flex named-signature, st.functions.get(callee)
+      save signature-names, named-signature.names
+
+    flex chosen, make list
+
+    walk lean-labels(current)
+      take label
+
+      flex named
+        or
+          st.functions.has(label.name)
+          st.overload-groups.has(label.name)
+          st.method-names.has(label.name)
+          st.records.has(label.name)
+          st.variant-enum.has(label.name)
+          is-foldable(label.name)
+          is-presence-builtin(label.name)
+
+      case
+        and
+          not(contains(signature-names, label.written))
+          named
+
+        chosen.push(label.at)
+
+    flex nesting, lean-calls-nested(current, chosen)
+    save current, nesting.node
+
+  flex is-lean, call-lean(current)
+  flex args, arguments-of(current)
+  flex names, names-of-call(current, args.length)
+
+  # THE LEAN SURFACE: a bare head that names a FORM is a
+  # construction of it, its labels the fields, rewritten into a
+  # record the record case types exactly as a `make` would. A
+  # value with no head has nowhere to go and is refused
+  case and(is-lean, construction)
+    flex fields, make list
+    flex positional, make list
+    flex at, 0
+
+    walk args
+      take arg
+
+      flex field-name, text-at(names, at)
+
+      fork
+        case is-absent(field-name)
+          positional.push(arg)
+        miss
+          flex field
+            make field-value
+              bind name, field-name
+              bind value, arg
+
+          fields.push(field)
+
+      save at, add(at, 1)
+
+    case is-above(positional.length, 0)
+      say st
+        make type-mismatch
+        expression-span(get(positional, 0))
+        '"{callee}" is a form, so every value here needs a field name as its head. A property whose value is a read, a call or a list must start its own line, because an inline comma pops out of it'
+
+    flex record
+      construction-of
+        bind node, current
+        bind form-name, callee
+        bind fields
+
+    back
+      arranged-of
+        bind kept, record
+        bind args
+        bind left-out, no-positions
+
+  # a receiver-dispatched method or an unknown callee: the
+  # labels are documentation and the call stays positional
+  case not(has-signature)
+    flex lean-flags, lean-names-of-call(current)
+    flex any-lean-flag, false
+
+    walk lean-flags
+      take flag
+
+      case flag
+        save any-lean-flag, true
+
+    # only a label that came from a PROPERTY HEAD is refused
+    case and(is-lean, any-lean-flag)
+      flex dropped, make list
+      flex at, 0
+
+      walk written-names(current)
+        take one
+
+        case
+          and
+            is-present(one)
+            is-below(at, lean-flags.length)
+            get(lean-flags, at)
+
+          dropped.push(one)
+
+        save at, add(at, 1)
+
+      flex dropped-listed, dropped.join(', ')
+
+      say st
+        make type-mismatch
+        expression-span(current)
+        '"{callee}" is not a task or a form this file can see, so its properties ({dropped-listed}) name nothing'
+
+    # THE LABELS STILL SAY WHAT ORDER THEY WERE WRITTEN IN:
+    # where every form that has the method declares the label's
+    # parameter at ANOTHER position, the arguments are out of
+    # order
+    flex owners, make list
+    flex signatures, make list
+
+    walk st.method-table.keys()
+      take owner
+
+      flex methods, st.method-table.get(owner)
+      flex mangled, ''
+
+      case methods.has(callee)
+        save mangled, methods.get(callee)
+
+      case st.functions.has(mangled)
+        owners.push(owner)
+        signatures.push(st.functions.get(mangled))
+
+    case is-above(signatures.length, 0)
+      flex at, 0
+
+      walk written-names(current)
+        take label
+
+        case is-present(label)
+          flex fits-here, false
+          flex elsewhere, false
+          flex which, 0
+
+          walk signatures
+            take method
+
+            flex declared, text-at(method.names, at)
+
+            case
+              or
+                is-equal(declared, label)
+                and
+                  is-equal(declared, 'self')
+                  is-equal(label, get(owners, which))
+
+              save fits-here, true
+
+            case contains(method.names, label)
+              save elsewhere, true
+
+            save which, add(which, 1)
+
+          case and(not(fits-here), elsewhere)
+            flex label-at, expression-span(current)
+
+            case is-below(at, args.length)
+              save label-at, expression-span(get(args, at))
+
+            flex first-signature, get(signatures, 0)
+            flex order, first-signature.names.join(', ')
+            flex position, ordinal(add(at, 1))
+
+            say st
+              make type-mismatch
+              label-at
+              '"{label}" is not the {position} parameter of "{callee}", and a call on a receiver passes its arguments in the order written. Write them in the method\'s order: {order}'
+
+        save at, add(at, 1)
+
+    back arranged-of(without-labels(current), args, no-positions)
+
+  flex signature, st.functions.get(callee)
+  flex spreads, call-spreads(current)
+  flex any-spread, has-any-spread(current)
+
+  # THE LEAN SURFACE, by the DECLARED type and never by the
+  # count: an inline comma after a bare-word value lifted out, a
+  # repeated list label accumulated, a one-item property
+  # unwrapped, a bare word naming a boolean parameter a flag
+  case and(is-lean, not(any-spread))
+    flex lifted
+      lean-lifted
+        bind st
+        bind signature
+        bind args
+        bind names
+
+    flex accumulated
+      lean-accumulated
+        bind st
+        bind signature
+        bind args, lifted.args
+        bind names, lifted.names
+
+    flex flagged
+      lean-flagged dispatch
+        st
+        signature
+        callee
+        accumulated.args
+        accumulated.names
+        env
+
+    save args, flagged.args
+    save names, flagged.names
+    save current, without-lean(with-arguments(current, args))
+
+  case and(is-lean, any-spread)
+    save current, without-lean(current)
+
+  case not(any-spread)
+    flex expanded-arguments
+      unswallow-empty-call-list
+        bind state, st
+        bind signature
+        bind call-arguments, args
+        bind argument-names, names
+
+    case is-unequal(expanded-arguments.length, args.length)
+      save args, expanded-arguments
+      save current, with-arguments(current, args)
+
+  case and(not(signature.rest), any-spread)
+    refuse-unexpected-spreads
+      bind st
+      bind args
+      bind spreads
+      bind callee-label, '"{callee}"'
+
+  # the arguments put in their declared positions
+  flex ordered, make list
+  flex filled-at, make list
+
+  walk signature.params
+    take param
+
+    ordered.push(unit-at(expression-span(current)))
+    filled-at.push(false)
+
+  flex has-rest, and(signature.rest, is-above(ordered.length, 0))
+  flex rest-index, subtract(ordered.length, 1)
+  flex rest-items, make list
+  flex rest-spreads, make list
+  flex rest-named-filled, false
+  flex next, 0
+  flex failed, false
+  flex failed-named, false
+  flex at, 0
+
+  walk case, and(is-below(at, args.length), not(failed))
+    flex name, text-at(names, at)
+    flex arg, get(args, at)
+    flex is-spread, flag-at(spreads, at)
+
+    fork
+      case and(has-rest, is-spread)
+        fork
+          case rest-named-filled
+            flex rest-name, text-at(signature.names, rest-index)
+
+            say st
+              make type-mismatch
+              expression-span(arg)
+              '"{rest-name}" is given twice'
+
+            save failed-named, true
+          miss
+            rest-items.push(arg)
+            rest-spreads.push(true)
+      miss
+        fork
+          case is-absent(name)
+            # a positional argument takes the next unfilled
+            # position
+            flex limit, ordered.length
+
+            case has-rest
+              save limit, rest-index
+
+            walk case, and(is-below(next, limit), get(filled-at, next))
+              save next, add(next, 1)
+
+            fork
+              case
+                and
+                  has-rest
+                  or
+                    is-minimum(next, rest-index)
+                    is-above(rest-items.length, 0)
+
+                fork
+                  case rest-named-filled
+                    flex rest-name, text-at(signature.names, rest-index)
+
+                    say st
+                      make type-mismatch
+                      expression-span(arg)
+                      '"{rest-name}" is given twice'
+
+                    save failed-named, true
+                  miss
+                    rest-items.push(arg)
+                    rest-spreads.push(false)
+              miss
+                fork
+                  case is-minimum(next, ordered.length)
+                    flex plural, 's'
+
+                    case is-equal(ordered.length, 1)
+                      save plural, ''
+
+                    say-hinted st
+                      make type-mismatch
+                      expression-span(arg)
+                      '"{callee}" takes {ordered.length} argument{plural}, and this is one more'
+                      'if a comma put it here, close the call with parentheses, `{callee}(...)`, or stack its arguments one per line: a comma after a call written with a space puts what follows inside that call'
+
+                    save failed, true
+                  miss
+                    save ordered
+                      expressions-with
+                        bind values, ordered
+                        bind at, next
+                        bind value, arg
+
+                    save filled-at
+                      flags-with
+                        bind values, filled-at
+                        bind at, next
+                        bind value, true
+
+                    save next, add(next, 1)
+          miss
+            flex index, text-position-in(signature.names, name)
+
+            case
+              and
+                is-below(index, 0)
+                names-receiver
+                  bind st
+                  bind callee
+                  bind params, signature.names
+                  bind label, name
+
+              save index, 0
+
+            fork
+              case is-below(index, 0)
+                flex taken, signature.names.join(', ')
+
+                case is-absent(taken)
+                  save taken, 'nothing'
+
+                say st
+                  make type-mismatch
+                  expression-span(arg)
+                  '"{callee}" has no parameter "{name}" (it takes {taken})'
+
+                save failed-named, true
+              miss
+                fork
+                  case flag-at(signature.positional, index)
+                    say st
+                      make type-mismatch
+                      expression-span(arg)
+                      '"{name}" is a slot of "{callee}" and is given by position, never by name'
+
+                    save failed-named, true
+                  miss
+                    fork
+                      case
+                        or
+                          get(filled-at, index)
+                          and
+                            has-rest
+                            is-equal(index, rest-index)
+                            is-above(rest-items.length, 0)
+
+                        say st
+                          make type-mismatch
+                          expression-span(arg)
+                          '"{name}" is given twice'
+
+                        save failed-named, true
+                      miss
+                        save ordered
+                          expressions-with
+                            bind values, ordered
+                            bind at, index
+                            bind value, arg
+
+                        save filled-at
+                          flags-with
+                            bind values, filled-at
+                            bind at, index
+                            bind value, true
+
+                        case and(has-rest, is-equal(index, rest-index))
+                          save rest-named-filled, true
+
+    save at, add(at, 1)
+
+  case failed-named
+    save failed, true
+
+  case failed
+    back
+      arranged-of
+        without-spreads(without-names(with-arguments(current, args)))
+        args
+        no-positions
+
+  case and(has-rest, not(rest-named-filled))
+    flex packed-rest
+      pack-rest-value(rest-items, rest-spreads, expression-span(current))
+
+    save ordered
+      expressions-with
+        bind values, ordered
+        bind at, rest-index
+        bind value, packed-rest
+
+    save filled-at
+      flags-with
+        bind values, filled-at
+        bind at, rest-index
+        bind value, true
+
+  # omitted parameters filled from their defaults; one with no
+  # default must be trailing and optional
+  flex left-out, make list
+  flex filled, ordered.length
+  flex back-at, subtract(ordered.length, 1)
+
+  walk case
+    and
+      is-minimum(back-at, 0)
+      not(get(filled-at, back-at))
+
+    save filled, back-at
+    save back-at, subtract(back-at, 1)
+
+  flex call-span, expression-span(current)
+  save at, 0
+
+  walk signature.params
+    take param
+
+    case not(get(filled-at, at))
+      flex gap-type, resolve-held(st, param)
+      flex optional, flag-at(signature.optional, at)
+      flex empty-gap, make none
+
+      case and(is-below(at, filled), optional)
+        save empty-gap, empty-value(gap-type, call-span)
+
+        # a maybe has no empty value: left out before one the
+        # call fills, it is none (item term-self-host-001-1605)
+        sift empty-gap
+          case some
+            flex nothing, 0
+          miss save empty-gap, left-out-maybe(gap-type, call-span)
+
+      sift fallback-at(signature, at)
+        case some
+          take fallback
+
+          # Infer cloned `fall` defaults in `st.module-env`
+          # rather than the caller's local scope so defaults
+          # never accidentally capture caller variables.
+          flex cloned, spanned-at(copy-expression(fallback), call-span)
+
+          flex inferred-fallback
+            dispatch-infer-expression
+              bind dispatch
+              bind st
+              bind node, cloned
+              bind env, st.module-env
+
+          save ordered
+            expressions-with
+              bind values, ordered
+              bind at
+              bind value, inferred-fallback.node
+
+          save filled-at
+            flags-with
+              bind values, filled-at
+              bind at
+              bind value, true
+
+        case none
+          sift empty-gap
+            case some
+              take gap-value
+
+              save ordered
+                expressions-with
+                  bind values, ordered
+                  bind at
+                  bind value, gap-value
+
+              save filled-at
+                flags-with
+                  bind values, filled-at
+                  bind at
+                  bind value, true
+
+            case none
+              case is-below(at, filled)
+                flex needed, text-at(signature.names, at)
+
+                firm missing-message
+                  '"{callee}" needs "{needed}", which this call leaves out'
+
+                say-left-out st, call-span, missing-message, args
+
+                # the positions kept aligned for the rest of the
+                # check: in draft recovery mode pad a deferred
+                # typed hole so its parameter type unifies
+                # cleanly instead of leaving a unit
+                save filled-at
+                  flags-with
+                    bind values, filled-at
+                    bind at
+                    bind value, true
+
+                fork
+                  case is-draft-recovery-mode()
+                    firm missing-hole
+                      make-missing-argument-hole(call-span, missing-message)
+
+                    save ordered
+                      expressions-with
+                        bind values, ordered
+                        bind at
+                        bind value, missing-hole
+                  miss
+                    left-out.push(at)
+
+    save at, add(at, 1)
+
+  # Recompute `filled` now that trailing `fall` defaults may
+  # have populated later positions, and fill any newly exposed
+  # interior optional gaps before checking trailing parameters.
+  save filled, ordered.length
+  save back-at, subtract(ordered.length, 1)
+
+  walk case
+    and
+      is-minimum(back-at, 0)
+      not(get(filled-at, back-at))
+
+    save filled, back-at
+    save back-at, subtract(back-at, 1)
+
+  save at, 0
+
+  walk signature.params
+    take param
+
+    case
+      and
+        is-below(at, filled)
+        not(get(filled-at, at))
+
+      flex held-gap, resolve-held(st, param)
+
+      case flag-at(signature.optional, at)
+        flex interior-gap, empty-value(held-gap, call-span)
+
+        sift interior-gap
+          case some
+            flex nothing, 0
+          miss save interior-gap, left-out-maybe(held-gap, call-span)
+
+        sift interior-gap
+          case some
+            take interior-value
+
+            save ordered
+              expressions-with
+                bind values, ordered
+                bind at
+                bind value, interior-value
+
+            save filled-at
+              flags-with
+                bind values, filled-at
+                bind at
+                bind value, true
+
+          case none
+            flex needed, text-at(signature.names, at)
+
+            say-left-out st
+              call-span
+              '"{callee}" needs "{needed}" before later defaulted arguments'
+              args
+
+            save filled-at
+              flags-with
+                bind values, filled-at
+                bind at
+                bind value, true
+
+            left-out.push(at)
+
+    save at, add(at, 1)
+
+  # a trailing optional collection or text left out is its empty
+  # value, typed as the parameter; a trailing optional of any
+  # other type stays omitted; a REQUIRED one left out is refused
+  save at, 0
+
+  walk signature.params
+    take param
+
+    case not(get(filled-at, at))
+      flex held-param, resolve-held(st, param)
+
+      fork
+        case not(flag-at(signature.optional, at))
+          flex needed, text-at(signature.names, at)
+
+          firm missing-message
+            '"{callee}" needs "{needed}", which this call leaves out'
+
+          say-left-out st, call-span, missing-message, args
+
+          save filled-at
+            flags-with
+              bind values, filled-at
+              bind at
+              bind value, true
+
+          fork
+            case is-draft-recovery-mode()
+              firm missing-hole
+                make-missing-argument-hole(call-span, missing-message)
+
+              save ordered
+                expressions-with
+                  bind values, ordered
+                  bind at
+                  bind value, missing-hole
+            miss
+              left-out.push(at)
+        miss
+          sift empty-value(held-param, call-span)
+            case some
+              take trailing-value
+
+              save ordered
+                expressions-with
+                  bind values, ordered
+                  bind at
+                  bind value, trailing-value
+
+              save filled-at
+                flags-with
+                  bind values, filled-at
+                  bind at
+                  bind value, true
+
+            case none
+              flex nothing, 0
+
+    save at, add(at, 1)
+
+  flex end, ordered.length
+
+  walk case
+    and
+      is-above(end, 0)
+      not(get(filled-at, subtract(end, 1)))
+
+    save end, subtract(end, 1)
+
+  flex kept-args, make list
+  save at, 0
+
+  walk ordered
+    take one
+
+    case is-below(at, end)
+      case not(get(filled-at, at))
+        flex needed, text-at(signature.names, at)
+
+        say-left-out st
+          call-span
+          '"{callee}" leaves out optional argument "{needed}" before a later argument'
+          args
+
+        left-out.push(at)
+
+      kept-args.push(one)
+
+    save at, add(at, 1)
+
+  flex arranged-call
+    without-spreads(without-names(with-arguments(current, kept-args)))
+
+  back
+    arranged-of
+      bind kept, arranged-call
+      bind args, kept-args
+      bind left-out
+
+# Whether `given` contains any unresolved inference variable
+# anywhere inside it.
+task type-has-variable
+  take st, like infer-state
+  take given, like type
+  like boolean
+  mark private
+  # roam-reason: walks resolved type tree across nested
+  # type-variable indirections
+  mark roam
+
+  firm resolved, resolve-held(st, given)
+
+  sift resolved
+    case variable
+      back true
+    case array
+      take element
+      back type-has-variable(st, element)
+
+    case map
+      take key
+      take value
+
+      back
+        or
+          type-has-variable(st, key)
+          type-has-variable(st, value)
+
+    case named
+      take args
+
+      walk args
+        take argument-type
+
+        case type-has-variable(st, argument-type)
+          back true
+
+      back false
+
+    case function
+      take params
+      take result
+
+      walk params
+        take parameter-type
+
+        case type-has-variable(st, parameter-type)
+          back true
+
+      back type-has-variable(st, result)
+
+    miss back false
+
+# Verifies that all instantiated trait bounds of a candidate
+# overload hold after trial unification of its arguments.
+task overload-bounds-satisfied, mark private
+  take st, like infer-state
+  take bounds, like list type-bound
+  like boolean
+
+  case is-equal(bounds.length, 0)
+    back true
+
+  flex locals, make list
+
+  walk st.current-bounds
+    take enclosing-bound
+
+    firm enclosing-variable, resolve-deep(st, enclosing-bound.variable)
+
+    sift enclosing-variable
+      case variable
+        take enclosing-id
+
+        flex enclosing-arguments, make list
+
+        walk enclosing-bound.args
+          take extra-argument
+
+          enclosing-arguments.push(resolve-deep(st, extra-argument))
+
+        locals.push
+          make local-bound
+            bind var-id, enclosing-id
+            bind var-name, ''
+            bind mask, enclosing-bound.mask
+            bind args, enclosing-arguments
+            bind dict-var, 'trait-arg-{enclosing-bound.mask}-{enclosing-id}'
+
+      miss flex not-local-variable, 0
+
+  walk bounds
+    take bound
+
+    firm concrete, resolve-deep(st, bound.variable)
+
+    case is-error-type(concrete)
+      turn next
+
+    flex goal-arguments, make list
+    goal-arguments.push(concrete)
+
+    walk bound.args
+      take extra-argument
+
+      goal-arguments.push(resolve-deep(st, extra-argument))
+
+    firm goal
+      make instance-goal
+        bind mask, bound.mask
+        bind args, goal-arguments
+
+    firm outcome
+      resolve-instance-outcome
+        bind table, st.search-table
+        bind goal
+        bind locals
+
+    sift outcome.solution
+      case none
+        back false
+      case some
+        flex satisfied, 0
+
+  back true
+
+# Scores one `(argument, parameter)` pair BEFORE unification:
+#
+# - 4: exact concrete type match (including numeric width, text index kind, and `unknown -> unknown`)
+# - 3: narrowed match (bottom `never`, bounded generic, or structured generic like `list(t)`)
+# - 2: unconstrained generic parameter (`suit t`)
+# - 1: coercion, covariant top-type upcast (`T -> unknown`), FFI `dynamic`, or numeric width/float widening
+# - 0: incompatible (e.g., cross-text-index clash or unnarrowed `unknown -> concrete T`)
+task score-overload-parameter, mark private
+  take st, like infer-state
+  take argument-type, like type
+  take parameter-type, like type
+  take bounded-ids, like hash number, boolean
+  like number
+
+  firm argument-resolved, unfold-held(st, resolve-held(st, argument-type))
+
+  firm parameter-resolved
+    unfold-held(st, resolve-held(st, parameter-type))
+
+  case is-text-index-mismatch(argument-resolved, parameter-resolved)
+    back 0
+  case is-never-type(argument-resolved)
+    back 3
+
+  sift argument-resolved
+    case unknown
+      sift parameter-resolved
+        case unknown
+          back 4
+
+        case variable
+          take variable-id
+
+          case bounded-ids.has(variable-id)
+            back 3
+
+          back 2
+
+        miss back 0
+
+    case dynamic
+      sift parameter-resolved
+        case dynamic
+          back 4
+        case unknown
+          back 1
+
+        case variable
+          take variable-id
+
+          case bounded-ids.has(variable-id)
+            back 3
+
+          back 2
+
+        miss back 0
+
+    miss flex concrete-argument-check, 0
+
+  sift parameter-resolved
+    case unknown
+      back 1
+    case dynamic
+      back 0
+
+    case variable
+      take variable-id
+
+      case bounded-ids.has(variable-id)
+        back 3
+
+      back 2
+
+    miss flex concrete-parameter, 0
+
+  sift argument-resolved
+    case variable
+      back 2
+    miss flex concrete-argument, 0
+
+  case
+    and
+      not(type-has-variable(st, parameter-resolved))
+      is-equal(canonical-type-key(argument-resolved), canonical-type-key(parameter-resolved))
+
+    back 4
+
+  case type-has-variable(st, parameter-resolved)
+    back 3
+
+  # Numeric width widening or number/float coercion is tier 1
+  # (strictly below exact).
+  sift argument-resolved
+    case number
+      sift parameter-resolved
+        case number
+          back 1
+        case float
+          back 1
+        miss back 0
+
+    case float
+      sift parameter-resolved
+        case number
+          back 1
+        miss back 0
+
+    miss back 3
+
+# Scores one overload candidate transactionally without leaking
+# substitution bindings.
+task score-overload-candidate, mark private
+  take st, like infer-state
+  take candidate, like text
+  take argument-types, like list, like type
+  like overload-score
+
+  firm infeasible
+    make overload-score
+      bind feasible, false
+      bind exact-count, 0
+      bind narrowed-count, 0
+      bind generic-count, 0
+      bind coercion-count, 0
+      bind bound-count, 0
+      bind arity-slack, 0
+      bind minimum-tier, 0
+
+  case not(st.functions.has(candidate))
+    back infeasible
+
+  firm signature, st.functions.get(candidate)
+
+  case
+    or
+      is-below(argument-types.length, signature.min-args)
+      is-above(argument-types.length, signature.params.length)
+
+    back infeasible
+
+  firm snapshot, snapshot-substitution(st.sub)
+  firm instance, instantiate(signature, st.sub)
+
+  flex bounded-ids, like hash number, boolean
+    make hash
+
+  walk instance.bounds
+    take bound
+
+    firm bound-variable, resolve-held(st, bound.variable)
+
+    sift bound-variable
+      case variable
+        take variable-id
+        save bounded-ids.{variable-id}, true
+      miss flex concrete-bound, 0
+
+  flex exact-count, 0
+  flex narrowed-count, 0
+  flex generic-count, 0
+  flex coercion-count, 0
+  flex minimum-tier, 4
+  flex feasible, true
+  flex position-index, 0
+
+  walk argument-types
+    take argument-type
+
+    firm parameter-type, get(instance.params, position-index)
+
+    firm tier
+      score-overload-parameter
+        bind st
+        bind argument-type
+        bind parameter-type
+        bind bounded-ids
+
+    case is-equal(tier, 0)
+      save feasible, false
+
+      halt
+
+    case is-below(tier, minimum-tier)
+      save minimum-tier, tier
+
+    case is-equal(tier, 4)
+      save exact-count, add(exact-count, 1)
+
+    case is-equal(tier, 3)
+      save narrowed-count, add(narrowed-count, 1)
+
+    case is-equal(tier, 2)
+      save generic-count, add(generic-count, 1)
+
+    case is-equal(tier, 1)
+      save coercion-count, add(coercion-count, 1)
+
+    firm argument-resolved, unfold-held(st, resolve-held(st, argument-type))
+
+    firm parameter-resolved
+      unfold-held(st, resolve-held(st, parameter-type))
+
+    case not(is-never-type(argument-resolved))
+      firm argument-fits
+        fits-type
+          bind st
+          bind arg, argument-resolved
+          bind param, parameter-resolved
+
+      case not(argument-fits)
+        firm argument-unified
+          unify-types-deep
+            bind sub, st.sub
+            bind a, argument-resolved
+            bind b, parameter-resolved
+
+        case not(argument-unified)
+          save feasible, false
+
+          halt
+
+      unify-types-deep
+        bind sub, st.sub
+        bind a, argument-resolved
+        bind b, parameter-resolved
+
+    save position-index, add(position-index, 1)
+
+  case
+    and
+      feasible
+      not(overload-bounds-satisfied(st, instance.bounds))
+
+    save feasible, false
+
+  firm bound-count, instance.bounds.length
+
+  firm arity-slack
+    subtract(signature.params.length, argument-types.length)
+
+  rollback-substitution(st.sub, snapshot)
+
+  case not(feasible)
+    back infeasible
+
+  back
+    make overload-score
+      bind feasible, true
+      bind exact-count
+      bind narrowed-count
+      bind generic-count
+      bind coercion-count
+      bind bound-count
+      bind arity-slack
+      bind minimum-tier
+
+# Lexicographic specificity comparator: 1 if `left` strictly
+# dominates `right`, -1 if `right` strictly dominates `left`, 0
+# if tied.
+task compare-overload-scores, mark private
+  take left, like overload-score
+  take right, like overload-score
+  like number
+
+  case is-above(left.exact-count, right.exact-count)
+    back 1
+  case is-below(left.exact-count, right.exact-count)
+    back -1
+  case is-above(left.narrowed-count, right.narrowed-count)
+    back 1
+  case is-below(left.narrowed-count, right.narrowed-count)
+    back -1
+  case is-above(left.bound-count, right.bound-count)
+    back 1
+  case is-below(left.bound-count, right.bound-count)
+    back -1
+  case is-below(left.coercion-count, right.coercion-count)
+    back 1
+  case is-above(left.coercion-count, right.coercion-count)
+    back -1
+  case is-below(left.arity-slack, right.arity-slack)
+    back 1
+  case is-above(left.arity-slack, right.arity-slack)
+    back -1
+  case is-above(left.minimum-tier, right.minimum-tier)
+    back 1
+  case is-below(left.minimum-tier, right.minimum-tier)
+    back -1
+
+  back 0
+
+# the members of an overload group, from the state's
+# overload-groups (decision 069 section 3)
+task overload-candidates, mark private
+  take st, like infer-state
+  take name, like text
+  like list text
+
+  back st.overload-groups.get(name)
+
+# whether an argument's type fits a parameter's: a type variable
+# fits anything, any value upcasts to strict top-type `unknown`,
+# while `unknown` never fits concrete types; a form matches by
+# name, a list by its element, a map by its key and value, any
+# other kind by its kind
+task fits-type, mark private
+  take st, like infer-state
+  take arg, like type
+  take param, like type
+  like boolean
+
+  flex a, resolve-held(st, arg)
+  flex p, resolve-held(st, param)
+
+  case or(is-wild(a), is-wild(p))
+    back true
+
+  # a list, hash or form with a loose element on one side only
+  # does not fit, as the unifier refuses it (decision 011 of
+  # term/compiler)
+  firm condition-value-17
+    holds-loose-clash
+      bind sub, st.sub
+      bind a
+      bind b, p
+
+  case condition-value-17
+    back false
+
+  sift p
+    case unknown
+      back true
+    miss flex non-top-parameter, 0
+
+  sift a
+    case unknown
+      back false
+    miss flex non-top-argument, 0
+
+  sift a
+    case named
+      take name, name a-name
+      take args, name a-args
+      take value-args, name a-values
+      take alias, name a-alias
+
+      sift p
+        case named
+          take name, name p-name
+          take args, name p-args
+          take value-args, name p-values
+          take alias, name p-alias
+
+          case is-unequal(a-name, p-name)
+            back false
+
+          firm is-universe-sort
+            or
+              is-equal(a-name, 'type')
+              is-equal(a-name, 'sort')
+              is-equal(a-name, 'hold')
+              is-equal(a-name, 'rank')
+
+          case not(is-universe-sort)
+            flex raw-left-values, make list
+
+            walk a-values
+              take value-expression
+
+              raw-left-values.push(value-expression)
+
+            flex raw-right-values, make list
+
+            walk p-values
+              take value-expression
+
+              raw-right-values.push(value-expression)
+
+            flex left-values
+              effective-value-args
+                bind sub, st.sub
+                bind form-name, a-name
+                bind raw-values, raw-left-values
+
+            flex right-values
+              effective-value-args
+                bind sub, st.sub
+                bind form-name, p-name
+                bind raw-values, raw-right-values
+
+            case
+              not(comparison-is-equal(value-args-compare(left-values, right-values)))
+              back false
+
+          case is-unequal(a-args.length, p-args.length)
+            back false
+
+          flex arg-idx, 0
+
+          walk a-args
+            take a-arg
+
+            case not(fits-type(st, a-arg, get(p-args, arg-idx)))
+              back false
+
+            save arg-idx, add(arg-idx, 1)
+
+          back true
+
+        miss back false
+
+    case array
+      take a-element
+
+      sift p
+        case array
+          take p-element
+
+          back
+            fits-type
+              bind st
+              bind arg, a-element
+              bind param, p-element
+
+        miss back false
+
+    case map
+      take key, name a-key
+      take value, name a-value
+
+      sift p
+        case map
+          take key, name p-key
+          take value, name p-value
+
+          firm condition-value-18
+            fits-type
+              bind st
+              bind arg, a-key
+              bind param, p-key
+
+          case condition-value-18
+            back
+              fits-type
+                bind st
+                bind arg, a-value
+                bind param, p-value
+
+          back false
+
+        miss back false
+
+    case function
+      take params, name a-params
+      take result, name a-result
+      take effects, name a-effects
+      take param-names, name a-param-names
+
+      sift p
+        case function
+          take params, name p-params
+          take result, name p-result
+          take effects, name p-effects
+          take param-names, name p-param-names
+
+          case is-unequal(a-params.length, p-params.length)
+            back false
+
+          flex actual-effects, make list
+
+          walk a-effects
+            take effect-name
+
+            actual-effects.push(effect-name)
+
+          flex wanted-effects, make list
+
+          walk p-effects
+            take effect-name
+
+            wanted-effects.push(effect-name)
+
+          firm condition-value-19
+            effects-compatible
+              bind actual-effects
+              bind wanted-effects
+              bind mode, make effect-mode.sub-effect
+
+          case not(comparison-is-equal(condition-value-19))
+            back false
+
+          flex fn-idx, 0
+
+          walk a-params
+            take a-param
+
+            case
+              not
+                fits-type
+                  bind st
+                  bind arg, p-params.get(fn-idx)
+                  bind param, a-param
+
+              back false
+
+            save fn-idx, add(fn-idx, 1)
+
+          back
+            fits-type
+              bind st
+              bind arg, a-result
+              bind param, p-result
+
+        miss back false
+
+    miss
+      firm condition-value-20
+        is-width-clash
+          bind sub, st.sub
+          bind a
+          bind b, p
+
+      case and(st.switches.widths, condition-value-20)
+        back false
+
+      back is-equal(a.kind, p.kind)
+
+# a type variable (strict top-type `unknown` is never a wildcard
+# for concrete types)
+task is-wild, mark private
+  take given, like type
+  like boolean
+
+  sift given
+    case variable
+      back true
+    miss back false
+
+# whether every argument fits its parameter jointly via
+# transactional trial unification (A4/A6: catches repeated
+# generic conflicts like `combine<a>(a, a)` called with
+# `(number, text)` and rolls back all speculative mutations
+# cleanly)
+task all-fit, mark private
+  take st, like infer-state
+  take arg-types, like list, like type
+  take params, like list, like type
+  like boolean
+
+  flex snap, snapshot-substitution(st.sub)
+  flex at, 0
+  flex ok, true
+
+  walk arg-types
+    take arg-type
+
+    case ok
+      flex left-side, unfold-held(st, arg-type)
+      flex right-side, unfold-held(st, get(params, at))
+
+      firm condition-value-21
+        unify-types-deep
+          bind sub, st.sub
+          bind a, left-side
+          bind b, right-side
+
+      case not(condition-value-21)
+        save ok, false
+
+    save at, add(at, 1)
+
+  rollback-substitution(st.sub, snap)
+  back ok
+
+# whether every argument and its parameter are both settled: no
+# variable or unknown on either side
+task all-exact, mark private
+  take st, like infer-state
+  take arg-types, like list, like type
+  take params, like list, like type
+  like boolean
+
+  flex at, 0
+
+  walk arg-types
+    take arg-type
+
+    flex a, resolve-held(st, arg-type)
+    flex p, resolve-held(st, get(params, at))
+
+    case or(is-wild(a), is-wild(p))
+      back false
+
+    save at, add(at, 1)
+
+  back true
+
+# the file the first top-level task of a name is defined in,
+# `''` where none says
+task defining-file, mark private
+  take st, like infer-state
+  take name, like text
+  like text
+
+  walk st.program
+    take one
+
+    sift one
+      case function
+        take name, name defined-name
+        take params, name defined-params
+        take body, name defined-body
+        take result, name defined-result
+
+        case is-equal(defined-name, name)
+          flex defined-span, statement-span(one)
+
+          sift defined-span.file
+            case some
+              take defined-file
+              back defined-file
+            case none
+              back ''
+
+      miss flex nothing, 0
+
+  back ''
+
+# a typed choice the import binding made between an imported
+# task and the methods of its name (a key holding `__anym`,
+# check/disambiguate.tree import-bound,
+# term-self-host-001-1006), decided as the flat program's
+# receiver dispatch decided it: a method that takes the call's
+# arity and whose settled receiver parameter the first
+# argument's settled type fits, else the task, whatever the
+# other arguments (the call's own check reports them, as it
+# did). An unknown or `like dynamic` receiver pins no form, so
+# it reaches the task. `<>` for any other group
+task method-choice-pick, mark private
+  take st, like infer-state
+  take key, like text
+  take candidates, like list text
+  take arg-types, like list, like type
+  like text
+
+  case is-below(index-of(key, '__anym'), 0)
+    back ''
+  case is-equal(arg-types.length, 0)
+    back ''
+
+  flex receiver, resolve-held(st, get(arg-types, 0))
+
+  case not(is-wild(receiver))
+    walk candidates
+      take candidate
+
+      case
+        and
+          st.method-files.has(candidate)
+          st.functions.has(candidate)
+
+        flex signature, st.functions.get(candidate)
+
+        case
+          and
+            is-minimum(arg-types.length, signature.min-args)
+            is-maximum(arg-types.length, signature.params.length)
+
+          flex instance, instantiate(signature, st.sub)
+          flex param, resolve-held(st, get(instance.params, 0))
+
+          case not(is-wild(param))
+            firm receiver-fits
+              fits-type
+                bind st
+                bind arg, receiver
+                bind param
+
+            case receiver-fits
+              back candidate
+
+  walk candidates
+    take candidate
+
+    case not(st.method-files.has(candidate))
+      back candidate
+
+  back ''
+
+# Choose among same-arity overloads by deterministic
+# constraint-based specificity scoring (exact >
+# narrowed/bounded/structured-generic > unconstrained generic >
+# coercion/gradual), verifying trait bounds transactionally and
+# attaching candidate definition spans on genuine ambiguity
+# ties.
+task choose-overload-with
+  take dispatch, like infer-dispatch
+  take st, like infer-state
+  take node, like expression
+  take env, like hash text, scheme
+  like expression
+
+  flex callee, callee-name(node)
+  flex candidates, make list
+
+  case st.overload-groups.has(callee)
+    save candidates, overload-candidates(st, callee)
+
+  flex arg-types, make list
+  flex args-out, make list
+
+  walk arguments-of(node)
+    take arg
+
+    flex arg-found
+      dispatch-infer-expression
+        bind dispatch
+        bind st
+        bind node, arg
+        bind env
+
+    args-out.push(arg-found.node)
+    arg-types.push(resolve-held(st, arg-found.type))
+
+  flex current, with-arguments(node, args-out)
+
+  # a choice the import binding made between an imported task
+  # and the methods of its name is decided by the receiver
+  # alone, as receiver dispatch decided it, before any fit: a
+  # `like dynamic` argument fits no parameter here, and the task
+  # it reached before is checked against its arguments as any
+  # call is
+  flex picked
+    method-choice-pick
+      bind st
+      bind key, callee
+      bind candidates
+      bind arg-types
+
+  case is-present(picked)
+    back with-callee(current, renamed-variable(callee-of(current), picked))
+
+  flex best-pool, make list
+
+  flex best-score
+    make overload-score
+      bind feasible, false
+      bind exact-count, 0
+      bind narrowed-count, 0
+      bind generic-count, 0
+      bind coercion-count, 0
+      bind bound-count, 0
+      bind arity-slack, 0
+      bind minimum-tier, 0
+
+  walk candidates
+    take candidate
+
+    firm score
+      score-overload-candidate
+        bind st
+        bind candidate
+        bind argument-types, arg-types
+
+    case score.feasible
+      fork
+        case not(best-score.feasible)
+          save best-score, score
+          flex fresh-pool, make list
+
+          fresh-pool.push(candidate)
+
+          save best-pool, fresh-pool
+        miss
+          firm ordering, compare-overload-scores(score, best-score)
+
+          fork
+            case is-above(ordering, 0)
+              save best-score, score
+              flex replaced-pool, make list
+
+              replaced-pool.push(candidate)
+
+              save best-pool, replaced-pool
+            miss
+              case is-equal(ordering, 0)
+                best-pool.push(candidate)
+
+  case is-equal(best-pool.length, 1)
+    back
+      with-callee current
+        renamed-variable(callee-of(current), get(best-pool, 0))
+
+  case is-above(best-pool.length, 1)
+    flex pool, best-pool
+    flex chosen, get(pool, subtract(pool.length, 1))
+
+    save current
+      with-callee(current, renamed-variable(callee-of(current), chosen))
+
+    # a tie is refused, naming every definition and attaching
+    # each candidate's definition span as a diagnostic marker:
+    # on by default since D10
+    case
+      and
+        is-above(pool.length, 1)
+        refuses-ambiguous(st.switches)
+
+      flex written, strip-overload-suffix(chosen)
+      flex each, make list
+      flex candidate-markers, make list
+      flex candidate-number, 1
+
+      walk pool
+        take candidate
+
+        flex shown, make list
+        flex pooled, st.functions.get(candidate)
+
+        walk pooled.params
+          take param
+
+          shown.push(show-type(resolve-held(st, param)))
+
+        flex defined, defining-file(st, candidate)
+        flex where, ''
+
+        case is-present(defined)
+          save where, ' in {defined}'
+
+        flex shown-listed, shown.join(', ')
+
+        each.push('({shown-listed}){where}')
+
+        case st.function-spans.has(candidate)
+          candidate-markers.push
+            make marker
+              bind span, st.function-spans.get(candidate)
+              bind label, 'candidate {candidate-number}: {written}({shown-listed})'
+
+        save candidate-number, add(candidate-number, 1)
+
+      flex each-listed, each.join(' and ')
+
+      firm ambiguity-input
+        make diagnostic-input
+          bind file, st.current-file
+          bind span, expression-span(current)
+          bind message
+            make some
+              'ambiguous call: {pool.length} definitions of "{written}" fit these arguments equally, {each-listed}, and the last one would run'
+          bind hint
+            make some
+              'give the argument a type where it is made, or name the definition apart'
+          bind markers, make some, candidate-markers
+
+      firm ambiguity-kind, make type-mismatch
+
+      st.diagnostics.push(diagnose(ambiguity-kind, ambiguity-input))
+
+    back current
+
+  flex shown, make list
+
+  walk candidates
+    take candidate
+
+    fork
+      case st.functions.has(candidate)
+        flex params-shown, make list
+        flex listed-signature, st.functions.get(candidate)
+
+        walk listed-signature.params
+          take param
+
+          params-shown.push(show-type(param))
+
+        flex params-listed, params-shown.join(', ')
+
+        shown.push('({params-listed})')
+      miss
+        shown.push(candidate)
+
+  flex args-shown, make list
+
+  walk arg-types
+    take arg-type
+
+    args-shown.push(show-type(arg-type))
+
+  flex args-listed, args-shown.join(', ')
+  flex shown-listed, shown.join(', ')
+  flex written, strip-both-suffixes(callee)
+
+  say st
+    make type-mismatch
+    expression-span(current)
+    'no overload of "{written}" takes ({args-listed}). It is defined for {shown-listed}'
+
+  back current
